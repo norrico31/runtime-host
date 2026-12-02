@@ -7,7 +7,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use wasmtime::component::ResourceTable;
-use wasmtime::{Engine, Store};
+use wasmtime::{Store, StoreLimits, StoreLimitsBuilder};
 
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
@@ -24,6 +24,7 @@ pub struct HostState {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    limits: StoreLimits,
 }
 
 impl WasiView for HostState {
@@ -79,8 +80,16 @@ impl InstancePool {
         pre: &ProxyPre<HostState>,
         workload_name: &str,
         instance_count: usize,
+        memory_limit_bytes: u64,
         telemetry: Arc<Telemetry>,
     ) -> wasmtime::Result<Self> {
+        let memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
+            wasmtime::Error::msg(format!(
+                "Memory limit for workload '{}' exceeds this platform's addressable size",
+                workload_name
+            ))
+        })?;
+
         let mut slots = Vec::with_capacity(instance_count);
 
         for index in 0..instance_count {
@@ -93,9 +102,15 @@ impl InstancePool {
                 None,
                 json!({
                     "creation_reason": "runtime_startup",
-                    "instance_index": index + 1
+                    "instance_index": index + 1,
+                    "memory_limit_bytes": memory_limit_bytes
                 }),
             );
+
+            let limits = StoreLimitsBuilder::new()
+                .memory_size(memory_limit)
+                .trap_on_grow_failure(true)
+                .build();
 
             let mut store = Store::new(
                 pre.engine(),
@@ -103,8 +118,12 @@ impl InstancePool {
                     table: ResourceTable::new(),
                     wasi: WasiCtx::builder().inherit_stdio().build(),
                     http: WasiHttpCtx::new(),
+                    limits,
                 },
             );
+
+            // Enforce the configured memory limit on this Store.
+            store.limiter(|state| &mut state.limits);
 
             store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
             store.set_fuel(WASM_FUEL_BUDGET)?;
@@ -119,7 +138,8 @@ impl InstancePool {
                 None,
                 json!({
                     "lifecycle": "persistent",
-                    "instance_index": index + 1
+                    "instance_index": index + 1,
+                    "memory_limit_bytes": memory_limit_bytes
                 }),
             );
 

@@ -30,12 +30,7 @@ use wasmtime::{Engine, Result, component::Linker};
 use wasmtime_wasi_http::{
     WasiHttpView,
     io::TokioIo,
-    p2::{
-        bindings::{
-            ProxyPre,
-            http::types::Scheme,
-        },
-    },
+    p2::bindings::{ProxyPre, http::types::Scheme},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -458,6 +453,7 @@ async fn main() -> Result<()> {
             workload.workload_name,
             workload.artifact_path,
             workload.instances,
+            workload.memory_limit,
             pre,
         ));
     }
@@ -471,15 +467,23 @@ async fn main() -> Result<()> {
     let mut services = Vec::new();
     let mut service_registry = network::ServiceRegistry::new();
 
-    for (workload_name, artifact_path, instance_count, pre) in prepared_workloads {
-        println!(
-            "Initializing workload '{}' with {} persistent instance(s).",
-            workload_name, instance_count
+    for (workload_name, artifact_path, instance_count, memory_limit, pre) in prepared_workloads {
+        let pool = Arc::new(
+            InstancePool::create(
+                &pre,
+                &workload_name,
+                instance_count,
+                memory_limit,
+                Arc::clone(&telemetry),
+            )
+            .await?,
         );
 
-        let pool = Arc::new(
-            InstancePool::create(&pre, &workload_name, instance_count, Arc::clone(&telemetry))
-                .await?,
+        println!(
+            "Initializing workload '{}' with {} persistent instance(s), memory_limit={} MiB.",
+            workload_name,
+            instance_count,
+            memory_limit / (1024 * 1024)
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;

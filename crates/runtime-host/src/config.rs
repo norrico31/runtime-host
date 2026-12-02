@@ -49,7 +49,8 @@ pub enum WorkloadKind {
     Service,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BuildDriver {
     Cargo,
     Command,
