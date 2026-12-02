@@ -1,5 +1,7 @@
 use std::{
+    collections::HashMap,
     fs::{self, File},
+    hash::Hash,
     path::PathBuf,
     process::Command,
 };
@@ -7,6 +9,52 @@ use std::{
 use wasmtime::{Engine, component::Component};
 
 use crate::config::{BuildConfig, BuildDriver, RuntimeConfig, WorkloadConfig};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CargoBuildKey {
+    manifest: PathBuf,
+    target: Option<String>,
+    profile: Option<String>,
+    package: Option<String>,
+    features: Vec<String>,
+    no_default_features: bool,
+    locked: bool,
+}
+
+fn cargo_build_key(
+    workload_name: &str,
+    build: &BuildConfig,
+) -> wasmtime::Result<CargoBuildKey> {
+    let manifest = build.manifest.as_ref().ok_or_else(|| {
+        wasmtime::Error::msg(format!(
+            "Cargo build for workload '{}' requires a manifest path",
+            workload_name
+        ))
+    })?;
+
+    let manifest = manifest.canonicalize().map_err(|err| {
+        wasmtime::Error::msg(format!(
+            "Unable to resolve Cargo manifest for workload '{}': {}: {}",
+            workload_name,
+            manifest.display(),
+            err
+        ))
+    })?;
+
+    let mut features = build.features.clone();
+    features.sort();
+    features.dedup();
+
+    Ok(CargoBuildKey {
+        manifest,
+        target: build.target.clone(),
+        profile: build.profile.clone(),
+        package: build.package.clone(),
+        features,
+        no_default_features: build.no_default_features,
+        locked: build.locked,
+    })
+}
 
 pub struct PreflightedWorkload {
     pub workload_name: String,
@@ -18,6 +66,9 @@ pub struct PreflightedWorkload {
 
 pub fn build_configured_artifacts(config: &RuntimeConfig) -> wasmtime::Result<()> {
     println!("Starting host-managed workload build pipeline...");
+
+    // Startup-scoped cache: identical Cargo configurations share one build.
+    let mut cargo_artifacts: HashMap<CargoBuildKey, PathBuf> = HashMap::new();
 
     for (name, workload) in &config.workloads {
         if !workload.enabled {
@@ -34,7 +85,7 @@ pub fn build_configured_artifacts(config: &RuntimeConfig) -> wasmtime::Result<()
         };
 
         println!(
-            "Building workload: name={} driver={:?} repository={}",
+            "Preparing workload build: name={} driver={:?} repository={}",
             name,
             build.driver,
             workload.repository.display()
@@ -58,11 +109,36 @@ pub fn build_configured_artifacts(config: &RuntimeConfig) -> wasmtime::Result<()
             })?;
         }
 
+        let mut cargo_key_for_cache = None;
+
         match build.driver {
             BuildDriver::Cargo => {
-                build_cargo_workload(name, workload, build)?;
+                let key = cargo_build_key(name, build)?;
+
+                if let Some(shared_artifact) = cargo_artifacts.get(&key) {
+                    println!(
+                        "Reusing shared Cargo artifact: workload={} source={}",
+                        name,
+                        shared_artifact.display()
+                    );
+
+                    copy_artifact(name, shared_artifact, &workload.artifact)?;
+                } else {
+                    println!(
+                        "Building unique Cargo configuration: workload={} manifest={}",
+                        name,
+                        key.manifest.display()
+                    );
+
+                    build_cargo_workload(name, workload, build)?;
+                }
+
+                cargo_key_for_cache = Some(key);
             }
+
             BuildDriver::Command => {
+                // Command builds are intentionally not deduplicated because
+                // their environment contains workload-specific values.
                 build_command_workload(name, workload, build)?;
             }
         }
@@ -75,10 +151,16 @@ pub fn build_configured_artifacts(config: &RuntimeConfig) -> wasmtime::Result<()
             )));
         }
 
-        if fs::metadata(&workload.artifact)
-            .map(|metadata| metadata.len() == 0)
-            .unwrap_or(true)
-        {
+        let metadata = fs::metadata(&workload.artifact).map_err(|err| {
+            wasmtime::Error::msg(format!(
+                "Unable to inspect artifact for workload '{}': {}: {}",
+                name,
+                workload.artifact.display(),
+                err
+            ))
+        })?;
+
+        if metadata.len() == 0 {
             return Err(wasmtime::Error::msg(format!(
                 "Build produced an empty artifact for workload '{}': {}",
                 name,
@@ -86,14 +168,28 @@ pub fn build_configured_artifacts(config: &RuntimeConfig) -> wasmtime::Result<()
             )));
         }
 
+        // Cache only after the artifact has been successfully produced
+        // and validated. The first workload's artifact becomes the source
+        // for subsequent workloads with the same Cargo build key.
+        if let Some(key) = cargo_key_for_cache {
+            cargo_artifacts
+                .entry(key)
+                .or_insert_with(|| workload.artifact.clone());
+        }
+
         println!(
-            "Build completed: workload={} artifact={}",
+            "Build artifact ready: workload={} artifact={} size={} bytes",
             name,
-            workload.artifact.display()
+            workload.artifact.display(),
+            metadata.len()
         );
     }
 
-    println!("Host-managed workload build pipeline completed.");
+    println!(
+        "Host-managed workload build pipeline completed: {} unique Cargo build configuration(s).",
+        cargo_artifacts.len()
+    );
+
     Ok(())
 }
 
