@@ -41,7 +41,7 @@ type HostResponse = Response<Full<Bytes>>;
 fn classify_runtime_error(err: &wasmtime::Error) -> &'static str {
     match err.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::Interrupt) => "runtime.epoch_interrupted",
-        Some(wasmtime::Trap::OutOfFuel) => "runtime.fuel_exhausted",
+        Some(wasmtime::Trap::OutOfFuel) => "resource.cpu.fuel_exhausted",
         Some(_) => "runtime.trap",
         None => "runtime.error",
     }
@@ -120,25 +120,25 @@ impl Server {
             }),
         );
 
-        // Lock one persistent instance. Requests assigned to the same
-        // instance are serialized; other instances remain available.
+        // Requests assigned to the same persistent instance are serialized.
+        // Other instances can continue executing independently.
         let mut runtime = Arc::clone(&slot.runtime).lock_owned().await;
 
-        // Reset per-request execution budgets.
+        // Reset the execution budgets for this request.
         runtime
             .store
             .set_epoch_deadline(instance::EPOCH_DEADLINE_TICKS as u64);
 
         runtime.store.set_fuel(instance::WASM_FUEL_BUDGET)?;
 
-        // Create request resources inside the EXISTING Store.
+        // Create request resources inside the existing Store.
         let incoming = runtime
             .store
             .data_mut()
             .http()
             .new_incoming_request(Scheme::Http, req)?;
 
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
 
         let out = runtime
             .store
@@ -146,69 +146,219 @@ impl Server {
             .http()
             .new_response_outparam(sender)?;
 
-        let task = tokio::spawn(async move {
-            // Split mutable and immutable borrows of RuntimeInstance.
-            let runtime = &mut *runtime;
+        // Capture the per-instance metrics before guest execution.
+        let memory_metrics = Arc::clone(&slot.memory_metrics);
+        let memory_before = memory_metrics.snapshot();
 
+        let execution_telemetry = Arc::clone(&self.telemetry);
+        let execution_component = self.component.clone();
+        let execution_instance_id = instance_id.clone();
+        let execution_request_id = request_id.clone();
+
+        // This task owns the Store lock for the entire guest execution.
+        // It returns the original Wasmtime error without converting it
+        // into a generic oneshot error.
+
+        let mut task = tokio::spawn(async move {
+            let execution_started = Instant::now();
+
+            let runtime = &mut *runtime;
             let store = &mut runtime.store;
             let proxy = &runtime.proxy;
 
-            // Execute using the existing persistent Store and Proxy.
-            proxy
+            let execution_result = proxy
                 .wasi_http_incoming_handler()
-                .call_handle(store, incoming, out)
-                .await
+                .call_handle(&mut *store, incoming, out)
+                .await;
+
+            let execution_wall_duration_us = execution_started.elapsed().as_micros();
+            let fuel_remaining = store.get_fuel().ok();
+
+            let fuel_consumed = if execution_result.is_ok() {
+                fuel_remaining.map(|remaining| {
+                    instance::WASM_FUEL_BUDGET.saturating_sub(remaining)
+                })
+            } else {
+                None
+            };
+
+            execution_telemetry.record(
+                "resource.execution.observed",
+                &execution_component,
+                Some(&execution_instance_id),
+                Some(&execution_request_id),
+                json!({
+                    "fuel_budget": instance::WASM_FUEL_BUDGET,
+                    "fuel_remaining": fuel_remaining,
+                    "fuel_consumed": fuel_consumed,
+                    "fuel_measurement_reliable": execution_result.is_ok(),
+                    "execution_wall_duration_us": execution_wall_duration_us
+                }),
+            );
+
+            let memory_after = memory_metrics.snapshot();
+
+            execution_telemetry.record(
+                "resource.memory.observed",
+                &execution_component,
+                Some(&execution_instance_id),
+                Some(&execution_request_id),
+                json!({
+                    "configured_limit_bytes": memory_after.configured_limit_bytes,
+                    "largest_observed_linear_memory_bytes":
+                        memory_after.largest_observed_linear_memory_bytes,
+                        "peak_linear_memory_bytes":
+                            memory_after.peak_linear_memory_bytes,
+                            "growth_attempts_total": memory_after.growth_attempts,
+                            "denied_growth_attempts_total":
+                                memory_after.denied_growth_attempts,
+                                "allocation_failures_total":
+                                    memory_after.allocation_failures
+                }),
+            );
+
+            let denied_delta = memory_after
+                .denied_growth_attempts
+                .saturating_sub(memory_before.denied_growth_attempts);
+
+            if denied_delta > 0 {
+                execution_telemetry.record(
+                    "resource.memory.growth_denied",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "denied_attempts_during_request": denied_delta,
+                        "configured_limit_bytes": memory_after.configured_limit_bytes,
+                        "last_denied_current_bytes":
+                            memory_after.last_denied_current_bytes,
+                            "last_denied_requested_bytes":
+                                memory_after.last_denied_requested_bytes
+                    }),
+                );
+            }
+
+            let allocation_failure_delta = memory_after
+                .allocation_failures
+                .saturating_sub(memory_before.allocation_failures);
+
+            if allocation_failure_delta > 0 {
+                execution_telemetry.record(
+                    "resource.memory.allocation_failed",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "allocation_failures_during_request": allocation_failure_delta
+                    }),
+                );
+            }
+
+            (execution_result, fuel_remaining, fuel_consumed)
         });
+
         let abort_handle = task.abort_handle();
 
-        let result = tokio::time::timeout(REQUEST_TIMEOUT, async move {
-            let response = match receiver.await {
-                Ok(Ok(response)) => response,
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
+            // Monitor both events. If the guest execution fails before producing
+            // an HTTP response, handle the Wasmtime error immediately.
+            let response = tokio::select! {
+                biased;
 
-                Ok(Err(err)) => {
-                    let _ = task.await;
+                response_result = &mut receiver => {
+                    match response_result {
+                        Ok(Ok(response)) => response,
 
-                    return Err(wasmtime::Error::msg(format!(
-                        "Guest HTTP response error: {err:?}"
-                    )));
+                        Ok(Err(response_error)) => {
+                            match task.await {
+                                Ok((Err(execution_error), _, _)) => {
+                                    return Err(execution_error);
+                                }
+
+                                Ok((Ok(()), _, _)) => {
+                                    return Err(wasmtime::Error::msg(format!(
+                                                "Guest HTTP response error: {response_error:?}"
+                                    )));
+                                }
+
+                                Err(join_error) => {
+                                    return Err(wasmtime::Error::msg(format!(
+                                                "Guest execution task failed: {join_error}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        Err(_) => {
+                            match task.await {
+                                Ok((Err(execution_error), _, _)) => {
+                                    return Err(execution_error);
+                                }
+
+                                Ok((Ok(()), _, _)) => {
+                                    return Err(wasmtime::Error::msg(
+                                            "Guest finished without setting an HTTP response"
+                                    ));
+                                }
+
+                                Err(join_error) => {
+                                    return Err(wasmtime::Error::msg(format!(
+                                                "Guest execution task failed: {join_error}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
                 }
 
-                Err(_) => {
-                    let message = match task.await {
-                        Ok(Ok(())) => "Guest finished without setting an HTTP response".to_string(),
-                        Ok(Err(err)) => err.to_string(),
-                        Err(err) => format!("Guest task failed: {err}"),
-                    };
+                execution_result = &mut task => {
+                    match execution_result {
+                        Ok((Err(execution_error), _, _)) => {
+                            return Err(execution_error);
+                        }
 
-                    return Err(wasmtime::Error::msg(message));
+                        Ok((Ok(()), _, _)) => {
+                            return Err(wasmtime::Error::msg(
+                                    "Guest execution completed without an HTTP response"
+                            ));
+                        }
+
+                        Err(join_error) => {
+                            return Err(wasmtime::Error::msg(format!(
+                                        "Guest execution task failed: {join_error}"
+                            )));
+                        }
+                    }
                 }
             };
 
-            // Consume the body while the persistent Store is still
-            // exclusively owned by this request.
+            // Collect the response body while the execution task still owns
+            // exclusive access to the persistent Store.
             let (parts, body) = response.into_parts();
 
             let collected = match body.collect().await {
                 Ok(body) => body,
 
-                Err(err) => {
+                Err(body_error) => {
                     task.abort();
                     let _ = task.await;
 
                     return Err(wasmtime::Error::msg(format!(
-                        "Failed to collect guest response body: {err}"
+                                "Failed to collect guest response body: {body_error}"
                     )));
                 }
             };
 
             match task.await {
-                Ok(Ok(())) => {}
+                Ok((Ok(()), _, _)) => {}
 
-                Ok(Err(err)) => return Err(err),
+                Ok((Err(execution_error), _, _)) => {
+                    return Err(execution_error);
+                }
 
-                Err(err) => {
+                Err(join_error) => {
                     return Err(wasmtime::Error::msg(format!(
-                        "Guest task join error: {err}"
+                                "Guest task join error: {join_error}"
                     )));
                 }
             }
@@ -289,7 +439,7 @@ impl Server {
             }
 
             Err(_) => {
-                // Do not reuse an instance whose execution was cancelled
+                // Never reuse an instance whose execution was cancelled
                 // by the request timeout.
                 abort_handle.abort();
                 slot.mark_unhealthy();
@@ -604,6 +754,7 @@ async fn main() -> Result<()> {
     println!("Runtime host initialized successfully.");
     println!("Active workloads: {}", active_workloads);
     println!("Persistent instances: {}", total_instances);
+    println!("Layer 1 resource observation: enabled");
     println!("==========================================");
 
     std::future::pending::<()>().await;

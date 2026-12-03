@@ -21,10 +21,7 @@ struct CargoBuildKey {
     locked: bool,
 }
 
-fn cargo_build_key(
-    workload_name: &str,
-    build: &BuildConfig,
-) -> wasmtime::Result<CargoBuildKey> {
+fn cargo_build_key(workload_name: &str, build: &BuildConfig) -> wasmtime::Result<CargoBuildKey> {
     let manifest = build.manifest.as_ref().ok_or_else(|| {
         wasmtime::Error::msg(format!(
             "Cargo build for workload '{}' requires a manifest path",

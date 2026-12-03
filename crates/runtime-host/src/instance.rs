@@ -1,13 +1,13 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use wasmtime::component::ResourceTable;
-use wasmtime::{Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{ResourceLimiter, Store};
 
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
@@ -20,11 +20,141 @@ use crate::telemetry::Telemetry;
 pub const WASM_FUEL_BUDGET: u64 = 1_000_000_000;
 pub const EPOCH_DEADLINE_TICKS: u8 = 40;
 
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryMetricsSnapshot {
+    pub configured_limit_bytes: u64,
+    pub largest_observed_linear_memory_bytes: u64,
+    pub peak_linear_memory_bytes: u64,
+    pub growth_attempts: u64,
+    pub denied_growth_attempts: u64,
+    pub allocation_failures: u64,
+    pub last_denied_current_bytes: u64,
+    pub last_denied_requested_bytes: u64,
+}
+
+pub struct MemoryMetrics {
+    configured_limit_bytes: AtomicU64,
+    largest_observed_linear_memory_bytes: AtomicU64,
+    peak_linear_memory_bytes: AtomicU64,
+    growth_attempts: AtomicU64,
+    denied_growth_attempts: AtomicU64,
+    allocation_failures: AtomicU64,
+    last_denied_current_bytes: AtomicU64,
+    last_denied_requested_bytes: AtomicU64,
+}
+
+impl MemoryMetrics {
+    pub fn new(configured_limit_bytes: u64) -> Self {
+        Self {
+            configured_limit_bytes: AtomicU64::new(configured_limit_bytes),
+            largest_observed_linear_memory_bytes: AtomicU64::new(0),
+            peak_linear_memory_bytes: AtomicU64::new(0),
+            growth_attempts: AtomicU64::new(0),
+            denied_growth_attempts: AtomicU64::new(0),
+            allocation_failures: AtomicU64::new(0),
+            last_denied_current_bytes: AtomicU64::new(0),
+            last_denied_requested_bytes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn snapshot(&self) -> MemoryMetricsSnapshot {
+        MemoryMetricsSnapshot {
+            configured_limit_bytes: self.configured_limit_bytes.load(Ordering::Acquire),
+            largest_observed_linear_memory_bytes: self
+                .largest_observed_linear_memory_bytes
+                .load(Ordering::Acquire),
+            peak_linear_memory_bytes: self.peak_linear_memory_bytes.load(Ordering::Acquire),
+            growth_attempts: self.growth_attempts.load(Ordering::Relaxed),
+            denied_growth_attempts: self.denied_growth_attempts.load(Ordering::Relaxed),
+            allocation_failures: self.allocation_failures.load(Ordering::Relaxed),
+            last_denied_current_bytes: self.last_denied_current_bytes.load(Ordering::Acquire),
+            last_denied_requested_bytes: self.last_denied_requested_bytes.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Per-Store memory-growth limiter.
+///
+/// The configured limit is enforced against each linear memory separately.
+/// It is not a measurement or limit for the complete host-process footprint.
+pub struct MemoryLimiter {
+    metrics: Arc<MemoryMetrics>,
+}
+
+impl MemoryLimiter {
+    pub fn new(metrics: Arc<MemoryMetrics>) -> Self {
+        Self { metrics }
+    }
+}
+
+impl ResourceLimiter for MemoryLimiter {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let current_bytes = current as u64;
+        let desired_bytes = desired as u64;
+
+        self.metrics.growth_attempts.fetch_add(1, Ordering::Relaxed);
+
+        self.metrics
+            .largest_observed_linear_memory_bytes
+            .fetch_max(current_bytes, Ordering::AcqRel);
+
+        let configured_limit = self.metrics.configured_limit_bytes.load(Ordering::Acquire);
+
+        if desired_bytes > configured_limit {
+            self.metrics
+                .denied_growth_attempts
+                .fetch_add(1, Ordering::Relaxed);
+
+            self.metrics
+                .last_denied_current_bytes
+                .store(current_bytes, Ordering::Release);
+
+            self.metrics
+                .last_denied_requested_bytes
+                .store(desired_bytes, Ordering::Release);
+
+            return Ok(false);
+        }
+
+        self.metrics
+            .largest_observed_linear_memory_bytes
+            .fetch_max(desired_bytes, Ordering::AcqRel);
+
+        self.metrics
+            .peak_linear_memory_bytes
+            .fetch_max(desired_bytes, Ordering::AcqRel);
+
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.metrics
+            .allocation_failures
+            .fetch_add(1, Ordering::Relaxed);
+
+        Ok(())
+    }
+}
+
 pub struct HostState {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
-    limits: StoreLimits,
+    limits: MemoryLimiter,
 }
 
 impl WasiView for HostState {
@@ -56,6 +186,7 @@ pub struct RuntimeInstance {
 pub struct InstanceSlot {
     pub id: String,
     pub runtime: Arc<Mutex<RuntimeInstance>>,
+    pub memory_metrics: Arc<MemoryMetrics>,
     healthy: AtomicBool,
 }
 
@@ -83,7 +214,8 @@ impl InstancePool {
         memory_limit_bytes: u64,
         telemetry: Arc<Telemetry>,
     ) -> wasmtime::Result<Self> {
-        let memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
+        // Validate that the configured value is addressable on this platform.
+        let _memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
             wasmtime::Error::msg(format!(
                 "Memory limit for workload '{}' exceeds this platform's addressable size",
                 workload_name
@@ -107,10 +239,8 @@ impl InstancePool {
                 }),
             );
 
-            let limits = StoreLimitsBuilder::new()
-                .memory_size(memory_limit)
-                .trap_on_grow_failure(true)
-                .build();
+            let memory_metrics = Arc::new(MemoryMetrics::new(memory_limit_bytes));
+            let limits = MemoryLimiter::new(Arc::clone(&memory_metrics));
 
             let mut store = Store::new(
                 pre.engine(),
@@ -122,14 +252,15 @@ impl InstancePool {
                 },
             );
 
-            // Enforce the configured memory limit on this Store.
             store.limiter(|state| &mut state.limits);
 
             store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
             store.set_fuel(WASM_FUEL_BUDGET)?;
 
-            // Instantiate exactly once during startup.
+            // Instantiate once. Requests reuse this Store and Proxy.
             let proxy = pre.instantiate_async(&mut store).await?;
+
+            let memory = memory_metrics.snapshot();
 
             telemetry.record(
                 "instance.ready",
@@ -139,7 +270,9 @@ impl InstancePool {
                 json!({
                     "lifecycle": "persistent",
                     "instance_index": index + 1,
-                    "memory_limit_bytes": memory_limit_bytes
+                    "memory_limit_bytes": memory_limit_bytes,
+                    "largest_observed_linear_memory_bytes":
+                        memory.largest_observed_linear_memory_bytes
                 }),
             );
 
@@ -148,6 +281,7 @@ impl InstancePool {
             slots.push(Arc::new(InstanceSlot {
                 id: instance_id,
                 runtime: Arc::new(Mutex::new(runtime)),
+                memory_metrics,
                 healthy: AtomicBool::new(true),
             }));
         }
