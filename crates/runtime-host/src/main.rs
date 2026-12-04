@@ -64,6 +64,36 @@ impl Server {
         local_addr: SocketAddr,
     ) -> Result<HostResponse> {
         // Only the gateway may access internal workload listeners.
+        let started = Instant::now();
+
+        let trace_id = req
+            .headers()
+            .get("x-runtime-trace-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("missing-trace")
+            .to_string();
+
+        let parent_span_id = req
+            .headers()
+            .get("x-runtime-parent-span-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("missing-parent")
+            .to_string();
+
+        let caller_service = req
+            .headers()
+            .get("x-runtime-caller-service")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("external")
+            .to_string();
+
+        let caller_instance = req
+            .headers()
+            .get("x-runtime-caller-instance")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("external")
+            .to_string();
+
         let provided_token = req
             .headers()
             .get("x-runtime-internal-token")
@@ -84,6 +114,12 @@ impl Server {
 
         let request_id = format!("{}-req-{:06}", self.component, request_number);
 
+        let span_id = format!(
+            "{}-span-{}",
+            self.component,
+            request_id.rsplit('-').next().unwrap_or("000000")
+        );
+
         let Some(slot) = self.pool.select() else {
             self.telemetry.record(
                 "request.failed",
@@ -93,7 +129,14 @@ impl Server {
                 json!({
                     "method": method,
                     "path": path,
-                    "reason": "no_healthy_instances"
+                    "reason": "no_healthy_instances",
+
+                    // Layer 2: Causal context
+                    "trace_id": &trace_id,
+                    "span_id": &span_id,
+                    "parent_span_id": &parent_span_id,
+                    "caller_service": &caller_service,
+                    "caller_instance": &caller_instance
                 }),
             );
 
@@ -116,7 +159,14 @@ impl Server {
                 "source_ip": peer_addr.ip().to_string(),
                 "source_port": peer_addr.port(),
                 "destination_ip": local_addr.ip().to_string(),
-                "destination_port": local_addr.port()
+                "destination_port": local_addr.port(),
+
+                // Layer 2: Causal context
+                "trace_id": &trace_id,
+                "span_id": &span_id,
+                "parent_span_id": &parent_span_id,
+                "caller_service": &caller_service,
+                "caller_instance": &caller_instance
             }),
         );
 
@@ -155,6 +205,14 @@ impl Server {
         let execution_instance_id = instance_id.clone();
         let execution_request_id = request_id.clone();
 
+        // Layer 2: Preserve causal context inside the execution task.
+        let execution_trace_id = trace_id.clone();
+        let execution_span_id = span_id.clone();
+        let execution_parent_span_id = parent_span_id.clone();
+        let execution_caller_service = caller_service.clone();
+        let execution_caller_instance = caller_instance.clone();
+
+
         // This task owns the Store lock for the entire guest execution.
         // It returns the original Wasmtime error without converting it
         // into a generic oneshot error.
@@ -192,7 +250,14 @@ impl Server {
                     "fuel_remaining": fuel_remaining,
                     "fuel_consumed": fuel_consumed,
                     "fuel_measurement_reliable": execution_result.is_ok(),
-                    "execution_wall_duration_us": execution_wall_duration_us
+                    "execution_wall_duration_us": execution_wall_duration_us,
+
+                    // Layer 2: Causal context
+                    "trace_id": &execution_trace_id,
+                    "span_id": &execution_span_id,
+                    "parent_span_id": &execution_parent_span_id,
+                    "caller_service": &execution_caller_service,
+                    "caller_instance": &execution_caller_instance
                 }),
             );
 
@@ -213,7 +278,14 @@ impl Server {
                             "denied_growth_attempts_total":
                                 memory_after.denied_growth_attempts,
                                 "allocation_failures_total":
-                                    memory_after.allocation_failures
+                                    memory_after.allocation_failures,
+
+                                    // Layer 2: Causal context
+                                    "trace_id": &execution_trace_id,
+                                    "span_id": &execution_span_id,
+                                    "parent_span_id": &execution_parent_span_id,
+                                    "caller_service": &execution_caller_service,
+                                    "caller_instance": &execution_caller_instance
                 }),
             );
 
@@ -233,9 +305,16 @@ impl Server {
                         "last_denied_current_bytes":
                             memory_after.last_denied_current_bytes,
                             "last_denied_requested_bytes":
-                                memory_after.last_denied_requested_bytes
+                                memory_after.last_denied_requested_bytes,
+
+                                // Layer 2: Causal context
+                                "trace_id": &execution_trace_id,
+                                "span_id": &execution_span_id,
+                                "parent_span_id": &execution_parent_span_id,
+                                "caller_service": &execution_caller_service,
+                                "caller_instance": &execution_caller_instance
                     }),
-                );
+                ); 
             }
 
             let allocation_failure_delta = memory_after
@@ -249,10 +328,16 @@ impl Server {
                     Some(&execution_instance_id),
                     Some(&execution_request_id),
                     json!({
-                        "allocation_failures_during_request": allocation_failure_delta
+                        "allocation_failures_during_request": allocation_failure_delta,
+
+                        // Layer 2: Causal context
+                        "trace_id": &execution_trace_id,
+                        "span_id": &execution_span_id,
+                        "parent_span_id": &execution_parent_span_id,
+                        "caller_service": &execution_caller_service,
+                        "caller_instance": &execution_caller_instance
                     }),
-                );
-            }
+                );            }
 
             (execution_result, fuel_remaining, fuel_consumed)
         });
@@ -394,7 +479,14 @@ impl Server {
                             "client_error"
                         } else {
                             "success"
-                        }
+                        },
+
+                        // Layer 2: Causal context
+                        "trace_id": &trace_id,
+                        "span_id": &span_id,
+                        "parent_span_id": &parent_span_id,
+                        "caller_service": &caller_service,
+                        "caller_instance": &caller_instance
                     }),
                 );
 
@@ -414,7 +506,14 @@ impl Server {
                     Some(&request_id),
                     json!({
                         "error": message,
-                        "instance_health": "unhealthy"
+                        "instance_health": "unhealthy",
+
+                        // Layer 2: Causal context
+                        "trace_id": &trace_id,
+                        "span_id": &span_id,
+                        "parent_span_id": &parent_span_id,
+                        "caller_service": &caller_service,
+                        "caller_instance": &caller_instance
                     }),
                 );
 
@@ -426,7 +525,14 @@ impl Server {
                     json!({
                         "method": method,
                         "path": path,
-                        "error": message
+                        "error": message,
+
+                        // Layer 2: Causal context
+                        "trace_id": &trace_id,
+                        "span_id": &span_id,
+                        "parent_span_id": &parent_span_id,
+                        "caller_service": &caller_service,
+                        "caller_instance": &caller_instance
                     }),
                 );
 
@@ -457,7 +563,14 @@ impl Server {
                         "timeout_ms": REQUEST_TIMEOUT.as_millis(),
                         "duration_us": duration_us,
                         "reason": "wall_clock_timeout",
-                        "instance_health": "unhealthy"
+                        "instance_health": "unhealthy",
+
+                        // Layer 2: Causal context
+                        "trace_id": &trace_id,
+                        "span_id": &span_id,
+                        "parent_span_id": &parent_span_id,
+                        "caller_service": &caller_service,
+                        "caller_instance": &caller_instance
                     }),
                 );
 
