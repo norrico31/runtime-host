@@ -1,8 +1,16 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+
+use std::{
+    future::Future,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
 
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::{Request, Response, Uri, header::HeaderValue};
 use serde_json::json;
 use tokio::sync::Mutex;
 
@@ -11,14 +19,38 @@ use wasmtime::{ResourceLimiter, Store};
 
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
-    WasiHttpCtx, WasiHttpCtxView, WasiHttpView,
+    RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks,
+    WasiHttpView, default_send_request,
     p2::bindings::{Proxy, ProxyPre},
 };
 
-use crate::telemetry::Telemetry;
+use crate::{
+    network::ServiceRegistry,
+    telemetry::Telemetry,
+};
 
-pub const WASM_FUEL_BUDGET: u64 = 1_000_000_000;
+pub const WASM_FUEL_BUDGET: u64 = 100_000_000;
 pub const EPOCH_DEADLINE_TICKS: u8 = 40;
+
+type WasiHttpIoFuture =
+    Box<dyn Future<Output = wasmtime_wasi_http::Result<()>> + Send>;
+
+type WasiHttpSendFuture = Box<
+    dyn Future<
+        Output = wasmtime_wasi_http::Result<(Response<WasiBody>, WasiHttpIoFuture)>,
+    > + Send,
+>;
+
+/// Causal context belonging to the currently executing guest request.
+#[derive(Debug, Clone)]
+pub struct RequestCausalContext {
+    pub request_id: String,
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: String,
+    pub caller_service: String,
+    pub caller_instance: String,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryMetricsSnapshot {
@@ -150,11 +182,331 @@ impl ResourceLimiter for MemoryLimiter {
     }
 }
 
+/// Host-managed WASI HTTP hook.
+///
+/// Requests whose hostname matches a registered workload are routed
+/// through the runtime's internal service registry.
+struct RuntimeHttpHooks {
+    workload_name: String,
+    instance_id: String,
+    telemetry: Arc<Telemetry>,
+    request_context: Arc<StdMutex<Option<RequestCausalContext>>>,
+    registry: Option<Arc<ServiceRegistry>>,
+    internal_token: Option<Arc<String>>,
+    outgoing_sequence: AtomicU64,
+}
+
+impl RuntimeHttpHooks {
+    fn new(
+        workload_name: String,
+        instance_id: String,
+        telemetry: Arc<Telemetry>,
+        request_context: Arc<StdMutex<Option<RequestCausalContext>>>,
+    ) -> Self {
+        Self {
+            workload_name,
+            instance_id,
+            telemetry,
+            request_context,
+            registry: None,
+            internal_token: None,
+            outgoing_sequence: AtomicU64::new(0),
+        }
+    }
+
+    fn configure_network(
+        &mut self,
+        registry: Arc<ServiceRegistry>,
+        internal_token: Arc<String>,
+    ) {
+        self.registry = Some(registry);
+        self.internal_token = Some(internal_token);
+    }
+}
+
+impl WasiHttpHooks for RuntimeHttpHooks {
+    fn send_request(
+        &mut self,
+        mut request: Request<WasiBody>,
+        options: Option<RequestOptions>,
+        _fut: WasiHttpIoFuture,
+    ) -> WasiHttpSendFuture {
+        let original_uri = request.uri().clone();
+
+        let target_name = original_uri
+            .host()
+            .unwrap_or_default()
+            .to_string();
+
+        let endpoint = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.resolve(&target_name))
+            .cloned();
+
+        // Requests to destinations outside the internal service registry
+        // retain Wasmtime's standard WASI HTTP behavior.
+        let Some(endpoint) = endpoint else {
+            return Box::new(async move {
+                let (response, io) = default_send_request(request, options).await?;
+
+                Ok((
+                    response.map(BodyExt::boxed_unsync),
+                    Box::new(io) as WasiHttpIoFuture,
+                ))
+            });
+        };
+
+        let Some(internal_token) = self.internal_token.clone() else {
+            return Box::new(async {
+                Err(wasmtime_wasi_http::Error::ConfigurationError)
+            });
+        };
+
+        let context = self
+            .request_context
+            .lock()
+            .expect("request context mutex poisoned")
+            .clone();
+
+        let sequence = self.outgoing_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+
+        let outgoing_span_id =
+            format!("{}-out-span-{:06}", self.instance_id, sequence);
+
+        let trace_id = context
+            .as_ref()
+            .map(|context| context.trace_id.clone())
+            .unwrap_or_else(|| "untraced".to_string());
+
+        let parent_span_id = context
+            .as_ref()
+            .map(|context| context.span_id.clone())
+            .unwrap_or_else(|| "untraced".to_string());
+
+        let request_id = context
+            .as_ref()
+            .map(|context| context.request_id.clone());
+
+        let method = request.method().to_string();
+        let original_uri_string = original_uri.to_string();
+
+        // Rewrite the workload hostname to its registered internal address.
+        let path_and_query = original_uri
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or("/");
+
+        let rewritten_uri = format!(
+            "http://{}{}",
+            endpoint.address,
+            path_and_query
+        );
+
+        let rewritten_uri = match rewritten_uri.parse::<Uri>() {
+            Ok(uri) => uri,
+            Err(_) => {
+                return Box::new(async {
+                    Err(wasmtime_wasi_http::Error::HttpRequestUriInvalid)
+                });
+            }
+        };
+
+        *request.uri_mut() = rewritten_uri;
+
+        // The guest cannot choose or override runtime-internal credentials
+        // or causal metadata for this internal request.
+        let headers = request.headers_mut();
+
+        headers.insert(
+            "x-runtime-internal-token",
+            HeaderValue::from_str(internal_token.as_str())
+                .expect("generated internal token is a valid header value"),
+        );
+
+        headers.insert(
+            "x-runtime-trace-id",
+            HeaderValue::from_str(&trace_id)
+                .expect("generated trace ID is a valid header value"),
+        );
+
+        headers.insert(
+            "x-runtime-parent-span-id",
+            HeaderValue::from_str(&outgoing_span_id)
+                .expect("generated span ID is a valid header value"),
+        );
+
+        headers.insert(
+            "x-runtime-caller-service",
+            HeaderValue::from_str(&self.workload_name)
+                .expect("workload name is a valid header value"),
+        );
+
+        headers.insert(
+            "x-runtime-caller-instance",
+            HeaderValue::from_str(&self.instance_id)
+                .expect("instance ID is a valid header value"),
+        );
+
+        let telemetry = Arc::clone(&self.telemetry);
+        let caller_service = self.workload_name.clone();
+        let caller_instance = self.instance_id.clone();
+        let target_workload = target_name.clone();
+        let target_address = endpoint.address.to_string();
+
+        telemetry.record(
+            "dependency.call.started",
+            &caller_service,
+            Some(&caller_instance),
+            request_id.as_deref(),
+            json!({
+                "method": method,
+                "target_workload": target_workload,
+                "target_address": target_address,
+                "target_uri": original_uri_string,
+                "trace_id": trace_id,
+                "span_id": outgoing_span_id,
+                "parent_span_id": parent_span_id,
+                "caller_service": caller_service,
+                "caller_instance": caller_instance
+            }),
+        );
+
+        Box::new(async move {
+            match default_send_request(request, options).await {
+                Ok((response, io)) => {
+                    let status = response.status().as_u16();
+
+                    telemetry.record(
+                        "dependency.call.response_received",
+                        &caller_service,
+                        Some(&caller_instance),
+                        request_id.as_deref(),
+                        json!({
+                            "target_workload": target_workload,
+                            "target_address": target_address,
+                            "status": status,
+                            "trace_id": trace_id,
+                            "span_id": outgoing_span_id,
+                            "parent_span_id": parent_span_id
+                        }),
+                    );
+
+                    let io_telemetry = Arc::clone(&telemetry);
+                    let io_caller_service = caller_service.clone();
+                    let io_caller_instance = caller_instance.clone();
+                    let io_target_workload = target_workload.clone();
+                    let io_target_address = target_address.clone();
+                    let io_trace_id = trace_id.clone();
+                    let io_span_id = outgoing_span_id.clone();
+                    let io_parent_span_id = parent_span_id.clone();
+                    let io_request_id = request_id.clone();
+
+                    // Completion is recorded after the response body I/O
+                    // has also completed, not merely when headers arrive.
+                    let tracked_io = async move {
+                        match io.await {
+                            Ok(()) => {
+                                io_telemetry.record(
+                                    "dependency.call.completed",
+                                    &io_caller_service,
+                                    Some(&io_caller_instance),
+                                    io_request_id.as_deref(),
+                                    json!({
+                                        "target_workload": io_target_workload,
+                                        "target_address": io_target_address,
+                                        "status": status,
+                                        "trace_id": io_trace_id,
+                                        "span_id": io_span_id,
+                                        "parent_span_id": io_parent_span_id
+                                    }),
+                                );
+
+                                Ok(())
+                            }
+
+                            Err(error) => {
+                                io_telemetry.record(
+                                    "dependency.call.failed",
+                                    &io_caller_service,
+                                    Some(&io_caller_instance),
+                                    io_request_id.as_deref(),
+                                    json!({
+                                        "target_workload": io_target_workload,
+                                        "target_address": io_target_address,
+                                        "status": status,
+                                        "error": error.to_string(),
+                                        "trace_id": io_trace_id,
+                                        "span_id": io_span_id,
+                                        "parent_span_id": io_parent_span_id
+                                    }),
+                                );
+
+                                Err(error)
+                            }
+                        }
+                    };
+
+                    Ok((
+                        response.map(BodyExt::boxed_unsync),
+                        Box::new(tracked_io) as WasiHttpIoFuture,
+                    ))
+                }
+
+                Err(error) => {
+                    telemetry.record(
+                        "dependency.call.failed",
+                        &caller_service,
+                        Some(&caller_instance),
+                        request_id.as_deref(),
+                        json!({
+                            "target_workload": target_workload,
+                            "target_address": target_address,
+                            "error": error.to_string(),
+                            "trace_id": trace_id,
+                            "span_id": outgoing_span_id,
+                            "parent_span_id": parent_span_id
+                        }),
+                    );
+
+                    Err(error)
+                }
+            }
+        })
+    }
+}
+
 pub struct HostState {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     limits: MemoryLimiter,
+    hooks: RuntimeHttpHooks,
+    request_context: Arc<StdMutex<Option<RequestCausalContext>>>,
+}
+
+impl HostState {
+    pub fn set_request_context(&mut self, context: RequestCausalContext) {
+        *self
+            .request_context
+            .lock()
+            .expect("request context mutex poisoned") = Some(context);
+    }
+
+    pub fn clear_request_context(&mut self) {
+        *self
+            .request_context
+            .lock()
+            .expect("request context mutex poisoned") = None;
+    }
+
+    fn configure_network(
+        &mut self,
+        registry: Arc<ServiceRegistry>,
+        internal_token: Arc<String>,
+    ) {
+        self.hooks.configure_network(registry, internal_token);
+    }
 }
 
 impl WasiView for HostState {
@@ -171,7 +523,7 @@ impl WasiHttpView for HostState {
         WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
-            hooks: Default::default(),
+            hooks: &mut self.hooks,
         }
     }
 }
@@ -214,7 +566,6 @@ impl InstancePool {
         memory_limit_bytes: u64,
         telemetry: Arc<Telemetry>,
     ) -> wasmtime::Result<Self> {
-        // Validate that the configured value is addressable on this platform.
         let _memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
             wasmtime::Error::msg(format!(
                 "Memory limit for workload '{}' exceeds this platform's addressable size",
@@ -242,6 +593,15 @@ impl InstancePool {
             let memory_metrics = Arc::new(MemoryMetrics::new(memory_limit_bytes));
             let limits = MemoryLimiter::new(Arc::clone(&memory_metrics));
 
+            let request_context = Arc::new(StdMutex::new(None));
+
+            let hooks = RuntimeHttpHooks::new(
+                workload_name.to_string(),
+                instance_id.clone(),
+                Arc::clone(&telemetry),
+                Arc::clone(&request_context),
+            );
+
             let mut store = Store::new(
                 pre.engine(),
                 HostState {
@@ -249,6 +609,8 @@ impl InstancePool {
                     wasi: WasiCtx::builder().inherit_stdio().build(),
                     http: WasiHttpCtx::new(),
                     limits,
+                    hooks,
+                    request_context,
                 },
             );
 
@@ -257,7 +619,6 @@ impl InstancePool {
             store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
             store.set_fuel(WASM_FUEL_BUDGET)?;
 
-            // Instantiate once. Requests reuse this Store and Proxy.
             let proxy = pre.instantiate_async(&mut store).await?;
 
             let memory = memory_metrics.snapshot();
@@ -292,6 +653,23 @@ impl InstancePool {
         })
     }
 
+    /// Configure the internal network after all workload listeners
+    /// have been registered.
+    pub async fn configure_network(
+        &self,
+        registry: Arc<ServiceRegistry>,
+        internal_token: Arc<String>,
+    ) {
+        for slot in &self.slots {
+            let mut runtime = slot.runtime.lock().await;
+
+            runtime.store.data_mut().configure_network(
+                Arc::clone(&registry),
+                Arc::clone(&internal_token),
+            );
+        }
+    }
+
     /// Round-robin selection among healthy instances.
     pub fn select(&self) -> Option<Arc<InstanceSlot>> {
         if self.slots.is_empty() {
@@ -316,3 +694,4 @@ impl InstancePool {
         self.slots.len()
     }
 }
+

@@ -4,11 +4,14 @@ mod gateway;
 mod instance;
 mod network;
 mod telemetry;
+mod diagnosis;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Response, body::Incoming, server::conn::http1};
 use serde_json::json;
+
+use instance::{InstancePool, RequestCausalContext};
 
 use std::{
     io::Read,
@@ -20,7 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use instance::InstancePool;
 use telemetry::Telemetry;
 
 use tokio::net::TcpListener;
@@ -64,7 +66,6 @@ impl Server {
         local_addr: SocketAddr,
     ) -> Result<HostResponse> {
         // Only the gateway may access internal workload listeners.
-        let started = Instant::now();
 
         let trace_id = req
             .headers()
@@ -174,11 +175,15 @@ impl Server {
         // Other instances can continue executing independently.
         let mut runtime = Arc::clone(&slot.runtime).lock_owned().await;
 
-        // Reset the execution budgets for this request.
-        runtime
-            .store
-            .set_epoch_deadline(instance::EPOCH_DEADLINE_TICKS as u64);
-
+        // Make the current request's causal context available to WASI HTTP hooks.
+        runtime.store.data_mut().set_request_context(RequestCausalContext {
+            request_id: request_id.clone(),
+            trace_id: trace_id.clone(),
+            span_id: span_id.clone(),
+            parent_span_id: parent_span_id.clone(),
+            caller_service: caller_service.clone(),
+            caller_instance: caller_instance.clone(),
+        });
         runtime.store.set_fuel(instance::WASM_FUEL_BUDGET)?;
 
         // Create request resources inside the existing Store.
@@ -228,6 +233,8 @@ impl Server {
                 .wasi_http_incoming_handler()
                 .call_handle(&mut *store, incoming, out)
                 .await;
+
+            store.data_mut().clear_request_context();
 
             let execution_wall_duration_us = execution_started.elapsed().as_micros();
             let fuel_remaining = store.get_fuel().ok();
@@ -294,7 +301,8 @@ impl Server {
                 .saturating_sub(memory_before.denied_growth_attempts);
 
             if denied_delta > 0 {
-                execution_telemetry.record(
+                diagnosis::DiagnosisEngine::new().diagnose_and_record(
+                    &execution_telemetry,
                     "resource.memory.growth_denied",
                     &execution_component,
                     Some(&execution_instance_id),
@@ -302,19 +310,12 @@ impl Server {
                     json!({
                         "denied_attempts_during_request": denied_delta,
                         "configured_limit_bytes": memory_after.configured_limit_bytes,
-                        "last_denied_current_bytes":
-                            memory_after.last_denied_current_bytes,
-                            "last_denied_requested_bytes":
-                                memory_after.last_denied_requested_bytes,
-
-                                // Layer 2: Causal context
-                                "trace_id": &execution_trace_id,
-                                "span_id": &execution_span_id,
-                                "parent_span_id": &execution_parent_span_id,
-                                "caller_service": &execution_caller_service,
-                                "caller_instance": &execution_caller_instance
+                        "last_denied_current_bytes": memory_after.last_denied_current_bytes,
+                        "last_denied_requested_bytes": memory_after.last_denied_requested_bytes,
+                        "trace_id": &execution_trace_id,
+                        "span_id": &execution_span_id
                     }),
-                ); 
+                );               
             }
 
             let allocation_failure_delta = memory_after
@@ -322,22 +323,20 @@ impl Server {
                 .saturating_sub(memory_before.allocation_failures);
 
             if allocation_failure_delta > 0 {
-                execution_telemetry.record(
+                diagnosis::DiagnosisEngine::new().diagnose_and_record(
+                    &execution_telemetry,
                     "resource.memory.allocation_failed",
                     &execution_component,
                     Some(&execution_instance_id),
                     Some(&execution_request_id),
                     json!({
                         "allocation_failures_during_request": allocation_failure_delta,
-
-                        // Layer 2: Causal context
+                        "configured_limit_bytes": memory_after.configured_limit_bytes,
                         "trace_id": &execution_trace_id,
-                        "span_id": &execution_span_id,
-                        "parent_span_id": &execution_parent_span_id,
-                        "caller_service": &execution_caller_service,
-                        "caller_instance": &execution_caller_instance
+                        "span_id": &execution_span_id
                     }),
-                );            }
+                ); 
+            }
 
             (execution_result, fuel_remaining, fuel_consumed)
         });
@@ -496,6 +495,21 @@ impl Server {
             Ok(Err(err)) => {
                 let event_type = classify_runtime_error(&err);
                 let message = err.to_string();
+
+                // Layer 2: Diagnose the runtime failure.
+                diagnosis::DiagnosisEngine::new().diagnose_and_record(
+                    &self.telemetry,
+                    event_type,
+                    &self.component,
+                    Some(&instance_id),
+                    Some(&request_id),
+                    json!({
+                        "error": message,
+                        "trace_id": &trace_id,
+                        "span_id": &span_id,
+                        "parent_span_id": &parent_span_id
+                    }),
+                );
 
                 slot.mark_unhealthy();
 
@@ -790,6 +804,17 @@ async fn main() -> Result<()> {
     }
 
     let service_registry = Arc::new(service_registry);
+
+    // Configure every persistent instance with the completed service registry.
+    for (_, _, server) in &services {
+        server
+            .pool
+            .configure_network(
+                Arc::clone(&service_registry),
+                Arc::clone(&internal_token),
+            )
+            .await;
+        }
 
     println!(
         "Internal service registry initialized: {} workload(s).",
