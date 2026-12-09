@@ -126,7 +126,6 @@ pub fn calculate_next_memory_limit(current_limit_bytes: u64, requested_bytes: u6
 
     Some(next_limit)
 }
-
 /// Per-Store memory-growth limiter.
 ///
 /// The configured limit is enforced against each linear memory separately.
