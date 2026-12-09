@@ -1,4 +1,3 @@
-
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -91,10 +90,7 @@ impl Gateway {
             .body(body);
 
         for (name, value) in &headers {
-            if name == HOST
-                || name == CONNECTION
-                || name.as_str().starts_with("x-runtime-")
-            {
+            if name == HOST || name == CONNECTION || name.as_str().starts_with("x-runtime-") {
                 continue;
             }
 
@@ -175,4 +171,3 @@ pub async fn serve(gateway: Gateway, listener: tokio::net::TcpListener) -> Resul
         });
     }
 }
-

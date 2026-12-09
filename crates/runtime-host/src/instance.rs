@@ -1,4 +1,3 @@
-
 use std::{
     future::Future,
     sync::{
@@ -19,26 +18,23 @@ use wasmtime::{ResourceLimiter, Store};
 
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
-    RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks,
-    WasiHttpView, default_send_request,
+    RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
+    default_send_request,
     p2::bindings::{Proxy, ProxyPre},
 };
 
-use crate::{
-    network::ServiceRegistry,
-    telemetry::Telemetry,
-};
+use crate::{network::ServiceRegistry, telemetry::Telemetry};
 
 pub const WASM_FUEL_BUDGET: u64 = 100_000_000;
 pub const EPOCH_DEADLINE_TICKS: u8 = 40;
 
-type WasiHttpIoFuture =
-    Box<dyn Future<Output = wasmtime_wasi_http::Result<()>> + Send>;
+pub const MEMORY_GROWTH_STEP_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_ADAPTIVE_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+type WasiHttpIoFuture = Box<dyn Future<Output = wasmtime_wasi_http::Result<()>> + Send>;
 
 type WasiHttpSendFuture = Box<
-    dyn Future<
-        Output = wasmtime_wasi_http::Result<(Response<WasiBody>, WasiHttpIoFuture)>,
-    > + Send,
+    dyn Future<Output = wasmtime_wasi_http::Result<(Response<WasiBody>, WasiHttpIoFuture)>> + Send,
 >;
 
 /// Causal context belonging to the currently executing guest request.
@@ -103,6 +99,32 @@ impl MemoryMetrics {
             last_denied_requested_bytes: self.last_denied_requested_bytes.load(Ordering::Acquire),
         }
     }
+
+    pub fn set_configured_limit(&self, new_limit_bytes: u64) {
+        self.configured_limit_bytes
+            .store(new_limit_bytes, Ordering::Release);
+    }
+}
+
+/// Select the next memory limit without replacing the existing instance.
+///
+/// The requested size is rounded up to the next 128 MiB boundary.
+/// The adaptive ceiling is currently 512 MiB.
+pub fn calculate_next_memory_limit(current_limit_bytes: u64, requested_bytes: u64) -> Option<u64> {
+    let step = MEMORY_GROWTH_STEP_BYTES;
+
+    let rounded_limit = requested_bytes
+        .checked_add(step - 1)?
+        .checked_div(step)?
+        .checked_mul(step)?;
+
+    let next_limit = rounded_limit.max(current_limit_bytes.saturating_add(step));
+
+    if next_limit > MAX_ADAPTIVE_MEMORY_BYTES {
+        return None;
+    }
+
+    Some(next_limit)
 }
 
 /// Per-Store memory-growth limiter.
@@ -214,11 +236,7 @@ impl RuntimeHttpHooks {
         }
     }
 
-    fn configure_network(
-        &mut self,
-        registry: Arc<ServiceRegistry>,
-        internal_token: Arc<String>,
-    ) {
+    fn configure_network(&mut self, registry: Arc<ServiceRegistry>, internal_token: Arc<String>) {
         self.registry = Some(registry);
         self.internal_token = Some(internal_token);
     }
@@ -233,10 +251,7 @@ impl WasiHttpHooks for RuntimeHttpHooks {
     ) -> WasiHttpSendFuture {
         let original_uri = request.uri().clone();
 
-        let target_name = original_uri
-            .host()
-            .unwrap_or_default()
-            .to_string();
+        let target_name = original_uri.host().unwrap_or_default().to_string();
 
         let endpoint = self
             .registry
@@ -258,9 +273,7 @@ impl WasiHttpHooks for RuntimeHttpHooks {
         };
 
         let Some(internal_token) = self.internal_token.clone() else {
-            return Box::new(async {
-                Err(wasmtime_wasi_http::Error::ConfigurationError)
-            });
+            return Box::new(async { Err(wasmtime_wasi_http::Error::ConfigurationError) });
         };
 
         let context = self
@@ -271,8 +284,7 @@ impl WasiHttpHooks for RuntimeHttpHooks {
 
         let sequence = self.outgoing_sequence.fetch_add(1, Ordering::Relaxed) + 1;
 
-        let outgoing_span_id =
-            format!("{}-out-span-{:06}", self.instance_id, sequence);
+        let outgoing_span_id = format!("{}-out-span-{:06}", self.instance_id, sequence);
 
         let trace_id = context
             .as_ref()
@@ -284,9 +296,7 @@ impl WasiHttpHooks for RuntimeHttpHooks {
             .map(|context| context.span_id.clone())
             .unwrap_or_else(|| "untraced".to_string());
 
-        let request_id = context
-            .as_ref()
-            .map(|context| context.request_id.clone());
+        let request_id = context.as_ref().map(|context| context.request_id.clone());
 
         let method = request.method().to_string();
         let original_uri_string = original_uri.to_string();
@@ -297,18 +307,12 @@ impl WasiHttpHooks for RuntimeHttpHooks {
             .map(|value| value.as_str())
             .unwrap_or("/");
 
-        let rewritten_uri = format!(
-            "http://{}{}",
-            endpoint.address,
-            path_and_query
-        );
+        let rewritten_uri = format!("http://{}{}", endpoint.address, path_and_query);
 
         let rewritten_uri = match rewritten_uri.parse::<Uri>() {
             Ok(uri) => uri,
             Err(_) => {
-                return Box::new(async {
-                    Err(wasmtime_wasi_http::Error::HttpRequestUriInvalid)
-                });
+                return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestUriInvalid) });
             }
         };
 
@@ -326,8 +330,7 @@ impl WasiHttpHooks for RuntimeHttpHooks {
 
         headers.insert(
             "x-runtime-trace-id",
-            HeaderValue::from_str(&trace_id)
-                .expect("generated trace ID is a valid header value"),
+            HeaderValue::from_str(&trace_id).expect("generated trace ID is a valid header value"),
         );
 
         headers.insert(
@@ -344,8 +347,7 @@ impl WasiHttpHooks for RuntimeHttpHooks {
 
         headers.insert(
             "x-runtime-caller-instance",
-            HeaderValue::from_str(&self.instance_id)
-                .expect("instance ID is a valid header value"),
+            HeaderValue::from_str(&self.instance_id).expect("instance ID is a valid header value"),
         );
 
         let telemetry = Arc::clone(&self.telemetry);
@@ -500,11 +502,7 @@ impl HostState {
             .expect("request context mutex poisoned") = None;
     }
 
-    fn configure_network(
-        &mut self,
-        registry: Arc<ServiceRegistry>,
-        internal_token: Arc<String>,
-    ) {
+    fn configure_network(&mut self, registry: Arc<ServiceRegistry>, internal_token: Arc<String>) {
         self.hooks.configure_network(registry, internal_token);
     }
 }
@@ -549,6 +547,10 @@ impl InstanceSlot {
 
     pub fn mark_unhealthy(&self) {
         self.healthy.store(false, Ordering::Release);
+    }
+
+    pub fn mark_healthy(&self) {
+        self.healthy.store(true, Ordering::Release);
     }
 }
 
@@ -663,10 +665,10 @@ impl InstancePool {
         for slot in &self.slots {
             let mut runtime = slot.runtime.lock().await;
 
-            runtime.store.data_mut().configure_network(
-                Arc::clone(&registry),
-                Arc::clone(&internal_token),
-            );
+            runtime
+                .store
+                .data_mut()
+                .configure_network(Arc::clone(&registry), Arc::clone(&internal_token));
         }
     }
 
@@ -694,4 +696,3 @@ impl InstancePool {
         self.slots.len()
     }
 }
-

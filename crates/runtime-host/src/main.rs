@@ -1,10 +1,10 @@
 mod artifact;
 mod config;
+mod diagnosis;
 mod gateway;
 mod instance;
 mod network;
 mod telemetry;
-mod diagnosis;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -176,14 +176,17 @@ impl Server {
         let mut runtime = Arc::clone(&slot.runtime).lock_owned().await;
 
         // Make the current request's causal context available to WASI HTTP hooks.
-        runtime.store.data_mut().set_request_context(RequestCausalContext {
-            request_id: request_id.clone(),
-            trace_id: trace_id.clone(),
-            span_id: span_id.clone(),
-            parent_span_id: parent_span_id.clone(),
-            caller_service: caller_service.clone(),
-            caller_instance: caller_instance.clone(),
-        });
+        runtime
+            .store
+            .data_mut()
+            .set_request_context(RequestCausalContext {
+                request_id: request_id.clone(),
+                trace_id: trace_id.clone(),
+                span_id: span_id.clone(),
+                parent_span_id: parent_span_id.clone(),
+                caller_service: caller_service.clone(),
+                caller_instance: caller_instance.clone(),
+            });
         runtime.store.set_fuel(instance::WASM_FUEL_BUDGET)?;
 
         // Create request resources inside the existing Store.
@@ -218,7 +221,6 @@ impl Server {
         let execution_caller_service = caller_service.clone();
         let execution_caller_instance = caller_instance.clone();
 
-
         // This task owns the Store lock for the entire guest execution.
         // It returns the original Wasmtime error without converting it
         // into a generic oneshot error.
@@ -243,9 +245,7 @@ impl Server {
             let fuel_remaining = store.get_fuel().ok();
 
             let fuel_consumed = if execution_result.is_ok() {
-                fuel_remaining.map(|remaining| {
-                    instance::WASM_FUEL_BUDGET.saturating_sub(remaining)
-                })
+                fuel_remaining.map(|remaining| instance::WASM_FUEL_BUDGET.saturating_sub(remaining))
             } else {
                 None
             };
@@ -274,30 +274,79 @@ impl Server {
             let memory_after = memory_metrics.snapshot();
 
             let memory_growth_denied =
-                memory_after.denied_growth_attempts
-                > memory_before.denied_growth_attempts;
+                memory_after.denied_growth_attempts > memory_before.denied_growth_attempts;
 
             if memory_growth_denied {
+                // Quarantine the existing instance while its resource limit
+                // is being reconfigured.
                 execution_slot.mark_unhealthy();
 
-                execution_telemetry.record(
-                    "instance.unhealthy",
-                    &execution_component,
-                    Some(&execution_instance_id),
-                    Some(&execution_request_id),
-                    json!({
-                        "reason": "memory_limit_exceeded",
-                        "configured_limit_bytes": memory_after.configured_limit_bytes,
-                        "denied_growth_attempts": memory_after.denied_growth_attempts,
-                        "last_denied_current_bytes": memory_after.last_denied_current_bytes,
-                        "last_denied_requested_bytes": memory_after.last_denied_requested_bytes
-                    }),
+                let next_limit = instance::calculate_next_memory_limit(
+                    memory_after.configured_limit_bytes,
+                    memory_after.last_denied_requested_bytes,
                 );
 
-                eprintln!(
-                    "Instance {} marked unhealthy: memory limit exceeded",
-                    execution_instance_id
-                );
+                match next_limit {
+                    Some(new_limit_bytes) => {
+                        // Update the limiter used by this existing Store.
+                        // No Store or Component Instance replacement occurs.
+                        memory_metrics.set_configured_limit(new_limit_bytes);
+
+                        execution_telemetry.record(
+                            "resource.memory.reconfigured",
+                            &execution_component,
+                            Some(&execution_instance_id),
+                            Some(&execution_request_id),
+                            json!({
+                                "reconfiguration_type": "in_place_memory_limit_growth",
+                                "previous_limit_bytes": memory_after.configured_limit_bytes,
+                                "new_limit_bytes": new_limit_bytes,
+                                "growth_bytes": new_limit_bytes
+                                    - memory_after.configured_limit_bytes,
+                                    "denied_requested_bytes":
+                                        memory_after.last_denied_requested_bytes,
+                                        "instance_id": &execution_instance_id,
+                                        "instance_replaced": false,
+                                        "store_replaced": false
+                            }),
+                        );
+
+                        // The new limit is active for future memory growth.
+                        // Restore the same instance to service.
+                        execution_slot.mark_healthy();
+
+                        eprintln!(
+                            "Instance {} memory limit reconfigured in-place: {} MiB -> {} MiB",
+                            execution_instance_id,
+                            memory_after.configured_limit_bytes / (1024 * 1024),
+                            new_limit_bytes / (1024 * 1024)
+                        );
+                    }
+
+                    None => {
+                        // Do not restore an instance when the requested size
+                        // exceeds the adaptive memory ceiling.
+                        execution_telemetry.record(
+                            "instance.unhealthy",
+                            &execution_component,
+                            Some(&execution_instance_id),
+                            Some(&execution_request_id),
+                            json!({
+                                "reason": "memory_limit_exceeded",
+                                "configured_limit_bytes": memory_after.configured_limit_bytes,
+                                "requested_bytes":
+                                    memory_after.last_denied_requested_bytes,
+                                    "adaptive_memory_ceiling_bytes":
+                                        instance::MAX_ADAPTIVE_MEMORY_BYTES
+                            }),
+                        );
+
+                        eprintln!(
+                            "Instance {} remains unhealthy: adaptive memory ceiling reached",
+                            execution_instance_id
+                        );
+                    }
+                }
             }
 
             execution_telemetry.record(
@@ -345,7 +394,7 @@ impl Server {
                         "trace_id": &execution_trace_id,
                         "span_id": &execution_span_id
                     }),
-                );               
+                );
             }
 
             let allocation_failure_delta = memory_after
@@ -365,7 +414,7 @@ impl Server {
                         "trace_id": &execution_trace_id,
                         "span_id": &execution_span_id
                     }),
-                ); 
+                );
             }
 
             (execution_result, fuel_remaining, fuel_consumed)
@@ -458,7 +507,7 @@ impl Server {
                     let _ = task.await;
 
                     return Err(wasmtime::Error::msg(format!(
-                                "Failed to collect guest response body: {body_error}"
+                        "Failed to collect guest response body: {body_error}"
                     )));
                 }
             };
@@ -472,7 +521,7 @@ impl Server {
 
                 Err(join_error) => {
                     return Err(wasmtime::Error::msg(format!(
-                                "Guest task join error: {join_error}"
+                        "Guest task join error: {join_error}"
                     )));
                 }
             }
@@ -540,15 +589,14 @@ impl Server {
                         "parent_span_id": &parent_span_id
                     }),
                 );
-                
-               // Layer 3 investigate instance failure (initiate reconfiguration)
-               // create a vec for bound buffer request queue (for incoming request)
-               // get metadata and states by instance id
-               // pre-allocate / deallocate ram memory based on detection
-               // assert madvise (free | dontneed memory) (note this will panic the runtime engine(MUST AVOID)
-               // verify recovery validation
-               // process bound buffer requests thru concurrent async futures
 
+                // Layer 3 investigate instance failure (initiate reconfiguration)
+                // create a vec for bound buffer request queue (for incoming request)
+                // get metadata and states by instance id
+                // pre-allocate / deallocate ram memory based on detection
+                // assert madvise (free | dontneed memory) (note this will panic the runtime engine(MUST AVOID)
+                // verify recovery validation
+                // process bound buffer requests thru concurrent async futures
 
                 slot.mark_unhealthy();
 
@@ -848,12 +896,9 @@ async fn main() -> Result<()> {
     for (_, _, server) in &services {
         server
             .pool
-            .configure_network(
-                Arc::clone(&service_registry),
-                Arc::clone(&internal_token),
-            )
+            .configure_network(Arc::clone(&service_registry), Arc::clone(&internal_token))
             .await;
-        }
+    }
 
     println!(
         "Internal service registry initialized: {} workload(s).",
