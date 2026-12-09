@@ -204,6 +204,7 @@ impl Server {
         // Capture the per-instance metrics before guest execution.
         let memory_metrics = Arc::clone(&slot.memory_metrics);
         let memory_before = memory_metrics.snapshot();
+        let execution_slot = Arc::clone(&slot);
 
         let execution_telemetry = Arc::clone(&self.telemetry);
         let execution_component = self.component.clone();
@@ -229,11 +230,13 @@ impl Server {
             let store = &mut runtime.store;
             let proxy = &runtime.proxy;
 
+            // Refresh the epoch deadline for every request on this persistent Store.
+            store.set_epoch_deadline(instance::EPOCH_DEADLINE_TICKS as u64);
+
             let execution_result = proxy
                 .wasi_http_incoming_handler()
                 .call_handle(&mut *store, incoming, out)
                 .await;
-
             store.data_mut().clear_request_context();
 
             let execution_wall_duration_us = execution_started.elapsed().as_micros();
@@ -269,6 +272,33 @@ impl Server {
             );
 
             let memory_after = memory_metrics.snapshot();
+
+            let memory_growth_denied =
+                memory_after.denied_growth_attempts
+                > memory_before.denied_growth_attempts;
+
+            if memory_growth_denied {
+                execution_slot.mark_unhealthy();
+
+                execution_telemetry.record(
+                    "instance.unhealthy",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "reason": "memory_limit_exceeded",
+                        "configured_limit_bytes": memory_after.configured_limit_bytes,
+                        "denied_growth_attempts": memory_after.denied_growth_attempts,
+                        "last_denied_current_bytes": memory_after.last_denied_current_bytes,
+                        "last_denied_requested_bytes": memory_after.last_denied_requested_bytes
+                    }),
+                );
+
+                eprintln!(
+                    "Instance {} marked unhealthy: memory limit exceeded",
+                    execution_instance_id
+                );
+            }
 
             execution_telemetry.record(
                 "resource.memory.observed",
@@ -510,6 +540,15 @@ impl Server {
                         "parent_span_id": &parent_span_id
                     }),
                 );
+                
+               // Layer 3 investigate instance failure (initiate reconfiguration)
+               // create a vec for bound buffer request queue (for incoming request)
+               // get metadata and states by instance id
+               // pre-allocate / deallocate ram memory based on detection
+               // assert madvise (free | dontneed memory) (note this will panic the runtime engine(MUST AVOID)
+               // verify recovery validation
+               // process bound buffer requests thru concurrent async futures
+
 
                 slot.mark_unhealthy();
 
