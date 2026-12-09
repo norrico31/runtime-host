@@ -4,14 +4,13 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
 };
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Request, Response, Uri, header::HeaderValue};
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use wasmtime::component::ResourceTable;
 use wasmtime::{ResourceLimiter, Store};
@@ -25,6 +24,8 @@ use wasmtime_wasi_http::{
 
 use crate::{network::ServiceRegistry, telemetry::Telemetry};
 
+pub const MAX_QUEUED_REQUESTS: usize = 10_000;
+pub const MAX_ADMITTED_REQUESTS: usize = MAX_QUEUED_REQUESTS + 1;
 pub const WASM_FUEL_BUDGET: u64 = 100_000_000;
 pub const EPOCH_DEADLINE_TICKS: u8 = 40;
 
@@ -537,6 +538,7 @@ pub struct InstanceSlot {
     pub runtime: Arc<Mutex<RuntimeInstance>>,
     pub memory_metrics: Arc<MemoryMetrics>,
     healthy: AtomicBool,
+    request_slots: Arc<Semaphore>,
 }
 
 impl InstanceSlot {
@@ -550,6 +552,10 @@ impl InstanceSlot {
 
     pub fn mark_healthy(&self) {
         self.healthy.store(true, Ordering::Release);
+    }
+
+    pub fn try_acquire_request(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.request_slots).try_acquire_owned().ok()
     }
 }
 
@@ -645,6 +651,7 @@ impl InstancePool {
                 runtime: Arc::new(Mutex::new(runtime)),
                 memory_metrics,
                 healthy: AtomicBool::new(true),
+                request_slots: Arc::new(Semaphore::new(MAX_ADMITTED_REQUESTS)),
             }));
         }
 
@@ -677,10 +684,11 @@ impl InstancePool {
             return None;
         }
 
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed);
+        let slot_count = self.slots.len();
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % slot_count;
 
-        for offset in 0..self.slots.len() {
-            let index = (start + offset) % self.slots.len();
+        for offset in 0..slot_count {
+            let index = start.wrapping_add(offset) % slot_count;
             let slot = &self.slots[index];
 
             if slot.is_healthy() {
@@ -693,5 +701,9 @@ impl InstancePool {
 
     pub fn len(&self) -> usize {
         self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 }

@@ -8,7 +8,7 @@ mod telemetry;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Response, body::Incoming, server::conn::http1};
+use hyper::{Response, StatusCode, body::Incoming, server::conn::http1};
 use serde_json::json;
 
 use instance::{InstancePool, RequestCausalContext};
@@ -39,6 +39,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
 type HostResponse = Response<Full<Bytes>>;
+
+fn json_response(status: StatusCode, body: &'static str) -> HostResponse {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("valid HTTP response")
+}
 
 fn classify_runtime_error(err: &wasmtime::Error) -> &'static str {
     match err.downcast_ref::<wasmtime::Trap>() {
@@ -131,8 +139,6 @@ impl Server {
                     "method": method,
                     "path": path,
                     "reason": "no_healthy_instances",
-
-                    // Layer 2: Causal context
                     "trace_id": &trace_id,
                     "span_id": &span_id,
                     "parent_span_id": &parent_span_id,
@@ -141,12 +147,39 @@ impl Server {
                 }),
             );
 
-            return Ok(Response::builder()
-                .status(hyper::StatusCode::SERVICE_UNAVAILABLE)
-                .body(Full::new(Bytes::new()))
-                .expect("valid 503 response"));
+            return Ok(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":"no healthy instances available"}"#,
+            ));
         };
 
+        let instance_id = slot.id.clone();
+
+        // Acquire an admission permit before waiting for the Store lock.
+        // The permit stays alive until this handle() call returns.
+        let Some(_request_permit) = slot.try_acquire_request() else {
+            self.telemetry.record(
+                "request.failed",
+                &self.component,
+                Some(&instance_id),
+                Some(&request_id),
+                json!({
+                    "method": method,
+                    "path": path,
+                    "reason": "request_queue_full",
+                    "trace_id": &trace_id,
+                    "span_id": &span_id,
+                    "parent_span_id": &parent_span_id,
+                    "caller_service": &caller_service,
+                    "caller_instance": &caller_instance
+                }),
+            );
+
+            return Ok(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":"instance request queue full"}"#,
+            ));
+        };
         let instance_id = slot.id.clone();
 
         self.telemetry.record(
