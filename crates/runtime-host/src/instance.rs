@@ -7,9 +7,13 @@ use std::{
 };
 
 use http_body_util::BodyExt;
-use hyper::{Request, Response, Uri, header::HeaderValue};
+use hyper::{Request, Response, Uri, body::Incoming, header::HeaderValue};
 use serde_json::json;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+
+use tokio::sync::{mpsc, Mutex};
+use std::net::SocketAddr;
+use bytes::Bytes;
+use http_body_util::Full;
 
 use wasmtime::component::ResourceTable;
 use wasmtime::{ResourceLimiter, Store};
@@ -24,9 +28,18 @@ use wasmtime_wasi_http::{
 use crate::{network::ServiceRegistry, telemetry::Telemetry};
 
 pub const MAX_QUEUED_REQUESTS: usize = 10_000;
-pub const MAX_ADMITTED_REQUESTS: usize = MAX_QUEUED_REQUESTS + 1;
+
 pub const WASM_FUEL_BUDGET: u64 = 100_000_000;
 pub const EPOCH_DEADLINE_TICKS: u8 = 40;
+
+pub type QueuedResponse = Response<Full<Bytes>>;
+
+pub struct RequestJob {
+    pub request: Request<Incoming>,
+    pub peer_addr: SocketAddr,
+    pub local_addr: SocketAddr,
+    pub response_tx: tokio::sync::oneshot::Sender<Result<QueuedResponse, String>>,
+}
 
 pub const MEMORY_GROWTH_STEP_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_ADAPTIVE_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
@@ -532,12 +545,16 @@ pub struct RuntimeInstance {
 }
 
 /// A slot represents one independently managed instance.
+/// One persistent Wasmtime instance with its own bounded request queue.
 pub struct InstanceSlot {
     pub id: String,
     pub runtime: Arc<Mutex<RuntimeInstance>>,
     pub memory_metrics: Arc<MemoryMetrics>,
+
     healthy: AtomicBool,
-    request_slots: Arc<Semaphore>,
+
+    request_tx: mpsc::Sender<RequestJob>,
+    request_rx: Mutex<Option<mpsc::Receiver<RequestJob>>>,
 }
 
 impl InstanceSlot {
@@ -553,14 +570,33 @@ impl InstanceSlot {
         self.healthy.store(true, Ordering::Release);
     }
 
-    pub fn try_acquire_request(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.request_slots).try_acquire_owned().ok()
+    /// Non-blocking admission. Returns the job if the queue is full or closed.
+    pub fn enqueue(
+        &self,
+        job: RequestJob,
+    ) -> Result<(), mpsc::error::TrySendError<RequestJob>> {
+        self.request_tx.try_send(job)
+    }
+
+    /// The receiver is taken exactly once when the worker starts.
+    pub async fn take_request_receiver(
+        &self,
+    ) -> Option<mpsc::Receiver<RequestJob>> {
+        self.request_rx.lock().await.take()
+    }
+
+    pub fn queue_capacity(&self) -> usize {
+        self.request_tx.max_capacity()
+    }
+
+    pub fn remaining_queue_capacity(&self) -> usize {
+        self.request_tx.capacity()
     }
 }
 
 /// A workload owns a pool of persistent instances.
 pub struct InstancePool {
-    slots: Vec<Arc<InstanceSlot>>,
+    pub slots: Vec<Arc<InstanceSlot>>,
     cursor: AtomicUsize,
 }
 
@@ -645,12 +681,16 @@ impl InstancePool {
 
             let runtime = RuntimeInstance { store, proxy };
 
+            let (request_tx, request_rx) =
+                mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
+
             slots.push(Arc::new(InstanceSlot {
                 id: instance_id,
                 runtime: Arc::new(Mutex::new(runtime)),
                 memory_metrics,
                 healthy: AtomicBool::new(true),
-                request_slots: Arc::new(Semaphore::new(MAX_ADMITTED_REQUESTS)),
+                request_tx,
+                request_rx: Mutex::new(Some(request_rx)),
             }));
         }
 

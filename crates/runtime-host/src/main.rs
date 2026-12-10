@@ -11,7 +11,12 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Response, StatusCode, body::Incoming, server::conn::http1};
 use serde_json::json;
 
-use instance::{InstancePool, RequestCausalContext};
+use instance::{
+    InstancePool,
+    QueuedResponse,
+    RequestCausalContext,
+    RequestJob,
+};
 
 use std::{
     io::Read,
@@ -35,7 +40,7 @@ use wasmtime_wasi_http::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
-type HostResponse = Response<Full<Bytes>>;
+type HostResponse = QueuedResponse;
 
 fn classify_runtime_error(err: &wasmtime::Error) -> &'static str {
     match err.downcast_ref::<wasmtime::Trap>() {
@@ -44,6 +49,17 @@ fn classify_runtime_error(err: &wasmtime::Error) -> &'static str {
         Some(_) => "runtime.trap",
         None => "runtime.error",
     }
+}
+
+fn service_unavailable(message: &'static str) -> HostResponse {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(format!(
+            r#"{{"error":"{}"}}"#,
+            message
+        ))))
+        .expect("valid 503 response")
 }
 
 struct Server {
@@ -56,8 +72,178 @@ struct Server {
 }
 
 impl Server {
+    // ------------------------------------------------------------
+    // REQUEST ADMISSION
+    //
+    // This function does not execute WASM.
+    // It authenticates the request, selects an instance,
+    // and inserts the request into that instance's bounded queue.
+    // ------------------------------------------------------------
+
     async fn handle(
         &self,
+        req: hyper::Request<Incoming>,
+        peer_addr: SocketAddr,
+        local_addr: SocketAddr,
+    ) -> Result<HostResponse> {
+        let provided_token = req
+            .headers()
+            .get("x-runtime-internal-token")
+            .and_then(|value| value.to_str().ok());
+
+        // Authenticate before consuming queue capacity.
+        if provided_token != Some(self.internal_token.as_str()) {
+            return Ok(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Full::new(Bytes::new()))
+                .expect("valid 403 response"));
+        }
+
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+
+        let Some(slot) = self.pool.select() else {
+            self.telemetry.record(
+                "request.failed",
+                &self.component,
+                None,
+                None,
+                json!({
+                    "method": method,
+                    "path": path,
+                    "reason": "no_healthy_instances"
+                }),
+            );
+
+            return Ok(service_unavailable(
+                "no healthy instances available",
+            ));
+        };
+
+        let instance_id = slot.id.clone();
+
+        let (response_tx, response_rx) =
+            tokio::sync::oneshot::channel::<std::result::Result<HostResponse, String>>();
+
+        let job = RequestJob {
+            request: req,
+            peer_addr,
+            local_addr,
+            response_tx,
+        };
+
+        // Non-blocking bounded admission.
+        // Full queue or closed worker means immediate rejection.
+        if slot.enqueue(job).is_err() {
+            self.telemetry.record(
+                "request.failed",
+                &self.component,
+                Some(&instance_id),
+                None,
+                json!({
+                    "method": method,
+                    "path": path,
+                    "reason": "request_queue_full",
+                    "queue_capacity": instance::MAX_QUEUED_REQUESTS
+                }),
+            );
+
+            return Ok(service_unavailable(
+                "instance request queue full",
+            ));
+        }
+
+        // Wait for this queued request to be processed by its worker.
+        match response_rx.await {
+            Ok(Ok(response)) => Ok(response),
+
+            Ok(Err(error)) => {
+                eprintln!(
+                    "Queued request execution failed: workload={} instance={} error={}",
+                    self.component,
+                    instance_id,
+                    error
+                );
+
+                Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::new()))
+                    .expect("valid 500 response"))
+            }
+
+            Err(_) => {
+                eprintln!(
+                    "Request worker stopped before responding: workload={} instance={}",
+                    self.component,
+                    instance_id
+                );
+
+                Ok(service_unavailable(
+                    "request worker unavailable",
+                ))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // WORKER STARTUP
+    //
+    // One worker per persistent instance.
+    // Each worker consumes its instance's FIFO request queue.
+    // ------------------------------------------------------------
+
+    fn start_workers(self: &Arc<Self>) {
+        for slot in &self.pool.slots {
+            let server = Arc::clone(self);
+            let slot = Arc::clone(slot);
+
+            tokio::spawn(async move {
+                let Some(mut receiver) = slot.take_request_receiver().await else {
+                    eprintln!(
+                        "Request worker receiver already taken: {}",
+                        slot.id
+                    );
+                    return;
+                };
+
+                println!(
+                    "Request queue worker started: instance={} capacity={}",
+                    slot.id,
+                    instance::MAX_QUEUED_REQUESTS
+                );
+
+                while let Some(job) = receiver.recv().await {
+                    let response = server
+                        .process_request(
+                            Arc::clone(&slot),
+                            job.request,
+                            job.peer_addr,
+                            job.local_addr,
+                        )
+                        .await
+                        .map_err(|error| error.to_string());
+
+                    let _ = job.response_tx.send(response);
+                }
+
+                eprintln!(
+                    "Request queue worker stopped: {}",
+                    slot.id
+                );
+            });
+        }
+    }
+
+    // ------------------------------------------------------------
+    // REQUEST EXECUTION
+    //
+    // This contains the original WASM execution logic.
+    // It is called only by the instance's queue worker.
+    // ------------------------------------------------------------
+
+    async fn process_request(
+        &self,
+        slot: Arc<instance::InstanceSlot>,
         req: hyper::Request<Incoming>,
         peer_addr: SocketAddr,
         local_addr: SocketAddr,
@@ -90,25 +276,20 @@ impl Server {
             .unwrap_or("external")
             .to_string();
 
-        let provided_token = req
-            .headers()
-            .get("x-runtime-internal-token")
-            .and_then(|value| value.to_str().ok());
-
-        if provided_token != Some(self.internal_token.as_str()) {
-            return Ok(Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(Full::new(Bytes::new()))
-                .expect("valid 403 response"));
-        }
-
         let started = Instant::now();
         let method = req.method().to_string();
         let path = req.uri().path().to_string();
 
-        let request_number = self.request_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let request_number = self
+            .request_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
 
-        let request_id = format!("{}-req-{:06}", self.component, request_number);
+        let request_id = format!(
+            "{}-req-{:06}",
+            self.component,
+            request_number
+        );
 
         let span_id = format!(
             "{}-span-{}",
@@ -116,64 +297,7 @@ impl Server {
             request_id.rsplit('-').next().unwrap_or("000000")
         );
 
-        let Some(slot) = self.pool.select() else {
-            self.telemetry.record(
-                "request.failed",
-                &self.component,
-                None,
-                Some(&request_id),
-                json!({
-                    "method": method,
-                    "path": path,
-                    "reason": "no_healthy_instances",
-                    "trace_id": &trace_id,
-                    "span_id": &span_id,
-                    "parent_span_id": &parent_span_id,
-                    "caller_service": &caller_service,
-                    "caller_instance": &caller_instance
-                }),
-            );
-
-            return Ok(Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(
-                    r#"{"error":"no healthy instances available"}"#,
-                )))
-                .expect("valid 503 response"));
-        };
-
         let instance_id = slot.id.clone();
-
-        // Bounded request admission.
-        // The permit remains alive until this handle() call finishes.
-        let Some(_request_permit) = slot.try_acquire_request() else {
-            self.telemetry.record(
-                "request.failed",
-                &self.component,
-                Some(&instance_id),
-                Some(&request_id),
-                json!({
-                    "method": method,
-                    "path": path,
-                    "reason": "request_queue_full",
-                    "queue_capacity": instance::MAX_ADMITTED_REQUESTS,
-                    "trace_id": &trace_id,
-                    "span_id": &span_id,
-                    "parent_span_id": &parent_span_id,
-                    "caller_service": &caller_service,
-                    "caller_instance": &caller_instance
-                }),
-            );
-
-            return Ok(Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(
-                    r#"{"error":"instance request queue full"}"#,
-                )))
-                .expect("valid 503 response"));
-        };
 
         self.telemetry.record(
             "request.started",
@@ -195,8 +319,11 @@ impl Server {
             }),
         );
 
-        // Same-instance requests are serialized by the persistent Store mutex.
-        let mut runtime = Arc::clone(&slot.runtime).lock_owned().await;
+        // Persistent Store: one request at a time per instance.
+        // FIFO worker execution prevents concurrent access to this Store.
+        let mut runtime = Arc::clone(&slot.runtime)
+            .lock_owned()
+            .await;
 
         runtime
             .store
@@ -218,7 +345,8 @@ impl Server {
             .http()
             .new_incoming_request(Scheme::Http, req)?;
 
-        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let (sender, mut receiver) =
+            tokio::sync::oneshot::channel();
 
         let out = runtime
             .store
@@ -228,9 +356,10 @@ impl Server {
 
         let memory_metrics = Arc::clone(&slot.memory_metrics);
         let memory_before = memory_metrics.snapshot();
-        let execution_slot = Arc::clone(&slot);
 
+        let execution_slot = Arc::clone(&slot);
         let execution_telemetry = Arc::clone(&self.telemetry);
+
         let execution_component = self.component.clone();
         let execution_instance_id = instance_id.clone();
         let execution_request_id = request_id.clone();
@@ -248,7 +377,9 @@ impl Server {
             let store = &mut runtime.store;
             let proxy = &runtime.proxy;
 
-            store.set_epoch_deadline(instance::EPOCH_DEADLINE_TICKS as u64);
+            store.set_epoch_deadline(
+                instance::EPOCH_DEADLINE_TICKS as u64,
+            );
 
             let execution_result = proxy
                 .wasi_http_incoming_handler()
@@ -257,12 +388,15 @@ impl Server {
 
             store.data_mut().clear_request_context();
 
-            let execution_wall_duration_us = execution_started.elapsed().as_micros();
+            let execution_wall_duration_us =
+                execution_started.elapsed().as_micros();
 
             let fuel_remaining = store.get_fuel().ok();
 
             let fuel_consumed = if execution_result.is_ok() {
-                fuel_remaining.map(|remaining| instance::WASM_FUEL_BUDGET.saturating_sub(remaining))
+                fuel_remaining.map(|remaining| {
+                    instance::WASM_FUEL_BUDGET.saturating_sub(remaining)
+                })
             } else {
                 None
             };
@@ -289,19 +423,23 @@ impl Server {
             let memory_after = memory_metrics.snapshot();
 
             let memory_growth_denied =
-                memory_after.denied_growth_attempts > memory_before.denied_growth_attempts;
+                memory_after.denied_growth_attempts
+                    > memory_before.denied_growth_attempts;
 
             if memory_growth_denied {
                 execution_slot.mark_unhealthy();
 
-                let next_limit = instance::calculate_next_memory_limit(
-                    memory_after.configured_limit_bytes,
-                    memory_after.last_denied_requested_bytes,
-                );
+                let next_limit =
+                    instance::calculate_next_memory_limit(
+                        memory_after.configured_limit_bytes,
+                        memory_after.last_denied_requested_bytes,
+                    );
 
                 match next_limit {
                     Some(new_limit_bytes) => {
-                        memory_metrics.set_configured_limit(new_limit_bytes);
+                        memory_metrics.set_configured_limit(
+                            new_limit_bytes,
+                        );
 
                         execution_telemetry.record(
                             "resource.memory.reconfigured",
@@ -327,7 +465,8 @@ impl Server {
                         eprintln!(
                             "Instance {} memory limit reconfigured in-place: {} MiB -> {} MiB",
                             execution_instance_id,
-                            memory_after.configured_limit_bytes / (1024 * 1024),
+                            memory_after.configured_limit_bytes
+                                / (1024 * 1024),
                             new_limit_bytes / (1024 * 1024)
                         );
                     }
@@ -340,7 +479,8 @@ impl Server {
                             Some(&execution_request_id),
                             json!({
                                 "reason": "memory_limit_exceeded",
-                                "configured_limit_bytes": memory_after.configured_limit_bytes,
+                                "configured_limit_bytes":
+                                    memory_after.configured_limit_bytes,
                                 "requested_bytes":
                                     memory_after.last_denied_requested_bytes,
                                 "adaptive_memory_ceiling_bytes":
@@ -362,12 +502,14 @@ impl Server {
                 Some(&execution_instance_id),
                 Some(&execution_request_id),
                 json!({
-                    "configured_limit_bytes": memory_after.configured_limit_bytes,
+                    "configured_limit_bytes":
+                        memory_after.configured_limit_bytes,
                     "largest_observed_linear_memory_bytes":
                         memory_after.largest_observed_linear_memory_bytes,
                     "peak_linear_memory_bytes":
                         memory_after.peak_linear_memory_bytes,
-                    "growth_attempts_total": memory_after.growth_attempts,
+                    "growth_attempts_total":
+                        memory_after.growth_attempts,
                     "denied_growth_attempts_total":
                         memory_after.denied_growth_attempts,
                     "allocation_failures_total":
@@ -385,23 +527,25 @@ impl Server {
                 .saturating_sub(memory_before.denied_growth_attempts);
 
             if denied_delta > 0 {
-                diagnosis::DiagnosisEngine::new().diagnose_and_record(
-                    &execution_telemetry,
-                    "resource.memory.growth_denied",
-                    &execution_component,
-                    Some(&execution_instance_id),
-                    Some(&execution_request_id),
-                    json!({
-                        "denied_attempts_during_request": denied_delta,
-                        "configured_limit_bytes": memory_after.configured_limit_bytes,
-                        "last_denied_current_bytes":
-                            memory_after.last_denied_current_bytes,
-                        "last_denied_requested_bytes":
-                            memory_after.last_denied_requested_bytes,
-                        "trace_id": &execution_trace_id,
-                        "span_id": &execution_span_id
-                    }),
-                );
+                diagnosis::DiagnosisEngine::new()
+                    .diagnose_and_record(
+                        &execution_telemetry,
+                        "resource.memory.growth_denied",
+                        &execution_component,
+                        Some(&execution_instance_id),
+                        Some(&execution_request_id),
+                        json!({
+                            "denied_attempts_during_request": denied_delta,
+                            "configured_limit_bytes":
+                                memory_after.configured_limit_bytes,
+                            "last_denied_current_bytes":
+                                memory_after.last_denied_current_bytes,
+                            "last_denied_requested_bytes":
+                                memory_after.last_denied_requested_bytes,
+                            "trace_id": &execution_trace_id,
+                            "span_id": &execution_span_id
+                        }),
+                    );
             }
 
             let allocation_failure_delta = memory_after
@@ -409,21 +553,22 @@ impl Server {
                 .saturating_sub(memory_before.allocation_failures);
 
             if allocation_failure_delta > 0 {
-                diagnosis::DiagnosisEngine::new().diagnose_and_record(
-                    &execution_telemetry,
-                    "resource.memory.allocation_failed",
-                    &execution_component,
-                    Some(&execution_instance_id),
-                    Some(&execution_request_id),
-                    json!({
-                        "allocation_failures_during_request":
-                            allocation_failure_delta,
-                        "configured_limit_bytes":
-                            memory_after.configured_limit_bytes,
-                        "trace_id": &execution_trace_id,
-                        "span_id": &execution_span_id
-                    }),
-                );
+                diagnosis::DiagnosisEngine::new()
+                    .diagnose_and_record(
+                        &execution_telemetry,
+                        "resource.memory.allocation_failed",
+                        &execution_component,
+                        Some(&execution_instance_id),
+                        Some(&execution_request_id),
+                        json!({
+                            "allocation_failures_during_request":
+                                allocation_failure_delta,
+                            "configured_limit_bytes":
+                                memory_after.configured_limit_bytes,
+                            "trace_id": &execution_trace_id,
+                            "span_id": &execution_span_id
+                        }),
+                    );
             }
 
             (execution_result, fuel_remaining, fuel_consumed)
@@ -431,119 +576,147 @@ impl Server {
 
         let abort_handle = task.abort_handle();
 
-        let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let response = tokio::select! {
-                biased;
+        let result = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            async {
+                let response = tokio::select! {
+                    biased;
 
-                response_result = &mut receiver => {
-                    match response_result {
-                        Ok(Ok(response)) => response,
+                    response_result = &mut receiver => {
+                        match response_result {
+                            Ok(Ok(response)) => response,
 
-                        Ok(Err(response_error)) => {
-                            match task.await {
-                                Ok((Err(execution_error), _, _)) => {
-                                    return Err(execution_error);
-                                }
+                            Ok(Err(response_error)) => {
+                                match task.await {
+                                    Ok((Err(execution_error), _, _)) => {
+                                        return Err(execution_error);
+                                    }
 
-                                Ok((Ok(()), _, _)) => {
-                                    return Err(wasmtime::Error::msg(format!(
-                                        "Guest HTTP response error: {response_error:?}"
-                                    )));
-                                }
+                                    Ok((Ok(()), _, _)) => {
+                                        return Err(wasmtime::Error::msg(
+                                            format!(
+                                                "Guest HTTP response error: {response_error:?}"
+                                            )
+                                        ));
+                                    }
 
-                                Err(join_error) => {
-                                    return Err(wasmtime::Error::msg(format!(
-                                        "Guest execution task failed: {join_error}"
-                                    )));
+                                    Err(join_error) => {
+                                        return Err(wasmtime::Error::msg(
+                                            format!(
+                                                "Guest execution task failed: {join_error}"
+                                            )
+                                        ));
+                                    }
                                 }
                             }
-                        }
 
-                        Err(_) => {
-                            match task.await {
-                                Ok((Err(execution_error), _, _)) => {
-                                    return Err(execution_error);
-                                }
+                            Err(_) => {
+                                match task.await {
+                                    Ok((Err(execution_error), _, _)) => {
+                                        return Err(execution_error);
+                                    }
 
-                                Ok((Ok(()), _, _)) => {
-                                    return Err(wasmtime::Error::msg(
-                                        "Guest finished without setting an HTTP response"
-                                    ));
-                                }
+                                    Ok((Ok(()), _, _)) => {
+                                        return Err(wasmtime::Error::msg(
+                                            "Guest finished without setting an HTTP response"
+                                        ));
+                                    }
 
-                                Err(join_error) => {
-                                    return Err(wasmtime::Error::msg(format!(
-                                        "Guest execution task failed: {join_error}"
-                                    )));
+                                    Err(join_error) => {
+                                        return Err(wasmtime::Error::msg(
+                                            format!(
+                                                "Guest execution task failed: {join_error}"
+                                            )
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                execution_result = &mut task => {
-                    match execution_result {
-                        Ok((Err(execution_error), _, _)) => {
-                            return Err(execution_error);
-                        }
+                    execution_result = &mut task => {
+                        match execution_result {
+                            Ok((Err(execution_error), _, _)) => {
+                                return Err(execution_error);
+                            }
 
-                        Ok((Ok(()), _, _)) => {
-                            return Err(wasmtime::Error::msg(
-                                "Guest execution completed without an HTTP response"
-                            ));
-                        }
+                            Ok((Ok(()), _, _)) => {
+                                return Err(wasmtime::Error::msg(
+                                    "Guest execution completed without an HTTP response"
+                                ));
+                            }
 
-                        Err(join_error) => {
-                            return Err(wasmtime::Error::msg(format!(
-                                "Guest execution task failed: {join_error}"
-                            )));
+                            Err(join_error) => {
+                                return Err(wasmtime::Error::msg(
+                                    format!(
+                                        "Guest execution task failed: {join_error}"
+                                    )
+                                ));
+                            }
                         }
                     }
+                };
+
+                let (parts, body) = response.into_parts();
+
+                let collected = match body.collect().await {
+                    Ok(body) => body,
+
+                    Err(body_error) => {
+                        task.abort();
+                        let _ = task.await;
+
+                        return Err(wasmtime::Error::msg(
+                            format!(
+                                "Failed to collect guest response body: {body_error}"
+                            )
+                        ));
+                    }
+                };
+
+                match task.await {
+                    Ok((Ok(()), _, _)) => {}
+
+                    Ok((Err(execution_error), _, _)) => {
+                        return Err(execution_error);
+                    }
+
+                    Err(join_error) => {
+                        return Err(wasmtime::Error::msg(
+                            format!(
+                                "Guest task join error: {join_error}"
+                            )
+                        ));
+                    }
                 }
-            };
 
-            let (parts, body) = response.into_parts();
-
-            let collected = match body.collect().await {
-                Ok(body) => body,
-
-                Err(body_error) => {
-                    task.abort();
-                    let _ = task.await;
-
-                    return Err(wasmtime::Error::msg(format!(
-                        "Failed to collect guest response body: {body_error}"
-                    )));
-                }
-            };
-
-            match task.await {
-                Ok((Ok(()), _, _)) => {}
-
-                Ok((Err(execution_error), _, _)) => {
-                    return Err(execution_error);
-                }
-
-                Err(join_error) => {
-                    return Err(wasmtime::Error::msg(format!(
-                        "Guest task join error: {join_error}"
-                    )));
-                }
-            }
-
-            Ok(Response::from_parts(parts, Full::new(collected.to_bytes())))
-        })
+                Ok(Response::from_parts(
+                    parts,
+                    Full::new(collected.to_bytes()),
+                ))
+            },
+        )
         .await;
 
         match result {
             Ok(Ok(response)) => {
-                let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
+                let count = self.requests.fetch_add(
+                    1,
+                    Ordering::Relaxed,
+                ) + 1;
+
                 let status = response.status().as_u16();
                 let duration_us = started.elapsed().as_micros();
 
                 println!(
                     "host_observation request_count={} request_id={} instance_id={} method={} path={} status={} duration_us={}",
-                    count, request_id, instance_id, method, path, status, duration_us
+                    count,
+                    request_id,
+                    instance_id,
+                    method,
+                    path,
+                    status,
+                    duration_us
                 );
 
                 self.telemetry.record(
@@ -578,19 +751,20 @@ impl Server {
                 let event_type = classify_runtime_error(&err);
                 let message = err.to_string();
 
-                diagnosis::DiagnosisEngine::new().diagnose_and_record(
-                    &self.telemetry,
-                    event_type,
-                    &self.component,
-                    Some(&instance_id),
-                    Some(&request_id),
-                    json!({
-                        "error": message,
-                        "trace_id": &trace_id,
-                        "span_id": &span_id,
-                        "parent_span_id": &parent_span_id
-                    }),
-                );
+                diagnosis::DiagnosisEngine::new()
+                    .diagnose_and_record(
+                        &self.telemetry,
+                        event_type,
+                        &self.component,
+                        Some(&instance_id),
+                        Some(&request_id),
+                        json!({
+                            "error": message,
+                            "trace_id": &trace_id,
+                            "span_id": &span_id,
+                            "parent_span_id": &parent_span_id
+                        }),
+                    );
 
                 slot.mark_unhealthy();
 
@@ -627,7 +801,11 @@ impl Server {
                     }),
                 );
 
-                eprintln!("Instance {} marked unhealthy: {}", instance_id, message);
+                eprintln!(
+                    "Instance {} marked unhealthy: {}",
+                    instance_id,
+                    message
+                );
 
                 Ok(Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -675,10 +853,18 @@ impl Server {
     }
 }
 
-async fn serve_listener(listener: TcpListener, server: Arc<Server>) -> Result<()> {
+// ------------------------------------------------------------
+// HTTP LISTENER
+// ------------------------------------------------------------
+
+async fn serve_listener(
+    listener: TcpListener,
+    server: Arc<Server>,
+) -> Result<()> {
     loop {
         let local_addr = listener.local_addr()?;
         let (stream, peer_addr) = listener.accept().await?;
+
         let server = Arc::clone(&server);
 
         tokio::spawn(async move {
@@ -686,11 +872,16 @@ async fn serve_listener(listener: TcpListener, server: Arc<Server>) -> Result<()
                 let server = Arc::clone(&server);
 
                 async move {
-                    let response = match server.handle(req, peer_addr, local_addr).await {
+                    let response = match server
+                        .handle(req, peer_addr, local_addr)
+                        .await
+                    {
                         Ok(response) => response,
 
                         Err(err) => {
-                            eprintln!("component request failed: {err:#}");
+                            eprintln!(
+                                "component request failed: {err:#}"
+                            );
 
                             Response::builder()
                                 .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -707,11 +898,17 @@ async fn serve_listener(listener: TcpListener, server: Arc<Server>) -> Result<()
                 .serve_connection(TokioIo::new(stream), service)
                 .await
             {
-                eprintln!("connection {peer_addr} failed: {err}");
+                eprintln!(
+                    "connection {peer_addr} failed: {err}"
+                );
             }
         });
     }
 }
+
+// ------------------------------------------------------------
+// MAIN
+// ------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -719,17 +916,28 @@ async fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "wasm-services.toml".to_string());
 
-    println!("Loading runtime configuration: {}", config_path);
+    println!(
+        "Loading runtime configuration: {}",
+        config_path
+    );
 
     let runtime_config = config::RuntimeConfig::load(&config_path)
-        .map_err(|err| wasmtime::Error::msg(format!("Failed to load configuration: {err}")))?;
+        .map_err(|err| {
+            wasmtime::Error::msg(format!(
+                "Failed to load configuration: {err}"
+            ))
+        })?;
 
     std::fs::create_dir_all("telemetry")?;
 
-    let telemetry = Arc::new(Telemetry::open("telemetry/events.jsonl")?);
+    let telemetry = Arc::new(
+        Telemetry::open("telemetry/events.jsonl")?
+    );
 
     let mut token_bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut token_bytes)?;
+
+    std::fs::File::open("/dev/urandom")?
+        .read_exact(&mut token_bytes)?;
 
     let internal_token = Arc::new(
         token_bytes
@@ -741,6 +949,7 @@ async fn main() -> Result<()> {
     println!("Internal service access token initialized.");
 
     let mut wasmtime_config = wasmtime::Config::new();
+
     wasmtime_config.consume_fuel(true);
     wasmtime_config.epoch_interruption(true);
 
@@ -749,17 +958,24 @@ async fn main() -> Result<()> {
     println!("Wasmtime engine initialized successfully.");
 
     // PHASE 1: HOST-MANAGED ARTIFACT BUILD
-    let artifacts = artifact::build_configured_artifacts(&runtime_config)?;
+
+    let artifacts =
+        artifact::build_configured_artifacts(&runtime_config)?;
 
     let preflighted_workloads =
-        artifact::preflight_components(&engine, &runtime_config, &artifacts)?;
+        artifact::preflight_components(
+            &engine,
+            &runtime_config,
+            &artifacts,
+        )?;
 
     println!(
         "Artifact preflight passed for {} workload(s).",
         preflighted_workloads.len()
     );
 
-    // PHASE 3: COMPONENT LINKER PREFLIGHT
+    // PHASE 2: COMPONENT LINKER PREFLIGHT
+
     let mut prepared_workloads = Vec::new();
 
     for workload in preflighted_workloads {
@@ -770,33 +986,44 @@ async fn main() -> Result<()> {
 
         let mut linker = Linker::new(&engine);
 
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|err| {
-            wasmtime::Error::msg(format!(
-                "WASI linker setup failed for '{}': {}",
-                workload.workload_name, err
-            ))
-        })?;
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+            .map_err(|err| {
+                wasmtime::Error::msg(format!(
+                    "WASI linker setup failed for '{}': {}",
+                    workload.workload_name,
+                    err
+                ))
+            })?;
 
-        wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(|err| {
+        wasmtime_wasi_http::p2::add_only_http_to_linker_async(
+            &mut linker,
+        )
+        .map_err(|err| {
             wasmtime::Error::msg(format!(
                 "WASI HTTP linker setup failed for '{}': {}",
-                workload.workload_name, err
+                workload.workload_name,
+                err
             ))
         })?;
 
-        let instance_pre = linker.instantiate_pre(&workload.component).map_err(|err| {
-            wasmtime::Error::msg(format!(
-                "Component linker preflight failed for '{}': {}",
-                workload.workload_name, err
-            ))
-        })?;
+        let instance_pre = linker
+            .instantiate_pre(&workload.component)
+            .map_err(|err| {
+                wasmtime::Error::msg(format!(
+                    "Component linker preflight failed for '{}': {}",
+                    workload.workload_name,
+                    err
+                ))
+            })?;
 
-        let pre = ProxyPre::new(instance_pre).map_err(|err| {
-            wasmtime::Error::msg(format!(
-                "Proxy pre-instantiation failed for '{}': {}",
-                workload.workload_name, err
-            ))
-        })?;
+        let pre = ProxyPre::new(instance_pre)
+            .map_err(|err| {
+                wasmtime::Error::msg(format!(
+                    "Proxy pre-instantiation failed for '{}': {}",
+                    workload.workload_name,
+                    err
+                ))
+            })?;
 
         prepared_workloads.push((
             workload.workload_name,
@@ -812,11 +1039,21 @@ async fn main() -> Result<()> {
         prepared_workloads.len()
     );
 
-    // PHASE 4: CREATE PERSISTENT INSTANCE POOLS AND LISTENERS
-    let mut services = Vec::new();
-    let mut service_registry = network::ServiceRegistry::new();
+    // PHASE 3: CREATE PERSISTENT INSTANCE POOLS
 
-    for (workload_name, artifact_path, instance_count, memory_limit, pre) in prepared_workloads {
+    let mut services = Vec::new();
+
+    let mut service_registry =
+        network::ServiceRegistry::new();
+
+    for (
+        workload_name,
+        artifact_path,
+        instance_count,
+        memory_limit,
+        pre,
+    ) in prepared_workloads
+    {
         let pool = Arc::new(
             InstancePool::create(
                 &pre,
@@ -835,7 +1072,9 @@ async fn main() -> Result<()> {
             memory_limit / (1024 * 1024)
         );
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener =
+            TcpListener::bind("127.0.0.1:0").await?;
+
         let address = listener.local_addr()?;
 
         let server = Arc::new(Server {
@@ -847,9 +1086,16 @@ async fn main() -> Result<()> {
             internal_token: Arc::clone(&internal_token),
         });
 
+        // IMPORTANT: Start one queue worker for each instance.
+        server.start_workers();
+
         service_registry
             .register(workload_name.clone(), address)
-            .map_err(|err| wasmtime::Error::msg(format!("Workload registration failed: {err}")))?;
+            .map_err(|err| {
+                wasmtime::Error::msg(format!(
+                    "Workload registration failed: {err}"
+                ))
+            })?;
 
         telemetry.record(
             "runtime.started",
@@ -861,26 +1107,38 @@ async fn main() -> Result<()> {
                 "wasmtime_version": "50",
                 "artifact_path": artifact_path.display().to_string(),
                 "instance_count": pool.len(),
-                "listener_address": address.to_string()
+                "listener_address": address.to_string(),
+                "request_queue_capacity_per_instance":
+                    instance::MAX_QUEUED_REQUESTS
             }),
         );
 
         println!(
-            "Workload '{}' ready: listener={} instances={}",
+            "Workload '{}' ready: listener={} instances={} queue_capacity_per_instance={}",
             workload_name,
             address,
-            pool.len()
+            pool.len(),
+            instance::MAX_QUEUED_REQUESTS
         );
 
-        services.push((workload_name, listener, server));
+        services.push((
+            workload_name,
+            listener,
+            server,
+        ));
     }
+
+    // PHASE 4: CONFIGURE INTERNAL NETWORK
 
     let service_registry = Arc::new(service_registry);
 
     for (_, _, server) in &services {
         server
             .pool
-            .configure_network(Arc::clone(&service_registry), Arc::clone(&internal_token))
+            .configure_network(
+                Arc::clone(&service_registry),
+                Arc::clone(&internal_token),
+            )
             .await;
     }
 
@@ -890,34 +1148,46 @@ async fn main() -> Result<()> {
     );
 
     // PHASE 5: DEFAULT GATEWAY
-    let gateway_listener = if let Some(gateway_config) = &runtime_config.gateway {
-        if gateway_config.enabled {
-            let gateway =
-                gateway::Gateway::new(Arc::clone(&service_registry), Arc::clone(&internal_token))?;
 
-            let listener =
-                TcpListener::bind((gateway_config.host.as_str(), gateway_config.port)).await?;
+    let gateway_listener =
+        if let Some(gateway_config) = &runtime_config.gateway {
+            if gateway_config.enabled {
+                let gateway = gateway::Gateway::new(
+                    Arc::clone(&service_registry),
+                    Arc::clone(&internal_token),
+                )?;
 
-            println!(
-                "Default gateway listening on http://{}:{}",
-                gateway_config.host, gateway_config.port
-            );
+                let listener = TcpListener::bind((
+                    gateway_config.host.as_str(),
+                    gateway_config.port,
+                ))
+                .await?;
 
-            Some((gateway, listener))
+                println!(
+                    "Default gateway listening on http://{}:{}",
+                    gateway_config.host,
+                    gateway_config.port
+                );
+
+                Some((gateway, listener))
+            } else {
+                println!("Default gateway is disabled.");
+                None
+            }
         } else {
-            println!("Default gateway is disabled.");
+            println!(
+                "Gateway configuration not found. Gateway disabled."
+            );
             None
-        }
-    } else {
-        println!("Gateway configuration not found. Gateway disabled.");
-        None
-    };
+        };
 
     // PHASE 6: WASMTIME EPOCH TICKER
+
     let epoch_engine = engine.clone();
 
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(EPOCH_TICK);
+        let mut ticker =
+            tokio::time::interval(EPOCH_TICK);
 
         loop {
             ticker.tick().await;
@@ -926,19 +1196,30 @@ async fn main() -> Result<()> {
     });
 
     // PHASE 7: START INTERNAL WORKLOAD LISTENERS
+
     for (workload_name, listener, server) in services {
         tokio::spawn(async move {
-            if let Err(err) = serve_listener(listener, server).await {
-                eprintln!("Workload '{}' listener stopped: {err:#}", workload_name);
+            if let Err(err) =
+                serve_listener(listener, server).await
+            {
+                eprintln!(
+                    "Workload '{}' listener stopped: {err:#}",
+                    workload_name
+                );
             }
         });
     }
 
     // PHASE 8: START DEFAULT GATEWAY
+
     if let Some((gateway, listener)) = gateway_listener {
         tokio::spawn(async move {
-            if let Err(err) = gateway::serve(gateway, listener).await {
-                eprintln!("Default gateway stopped: {err:#}");
+            if let Err(err) =
+                gateway::serve(gateway, listener).await
+            {
+                eprintln!(
+                    "Default gateway stopped: {err:#}"
+                );
             }
         });
     }
@@ -960,6 +1241,11 @@ async fn main() -> Result<()> {
     println!("Runtime host initialized successfully.");
     println!("Active workloads: {}", active_workloads);
     println!("Persistent instances: {}", total_instances);
+    println!("Bounded FIFO request queues: enabled");
+    println!(
+        "Queue capacity per instance: {}",
+        instance::MAX_QUEUED_REQUESTS
+    );
     println!("Layer 1 resource observation: enabled");
     println!("==========================================");
 
