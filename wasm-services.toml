@@ -17,13 +17,11 @@ enabled = true
 [workloads.users]
 kind = "service"
 repository = "../sample-wasi-http-rust"
-artifact = "../sample-wasi-http-rust/target/wasm32-wasip2/release/sample_wasi_http_rust.wasm"
 enabled = true
 instances = 1
 
 [workloads.users.build]
 driver = "cargo"
-manifest = "../sample-wasi-http-rust/Cargo.toml"
 target = "wasm32-wasip2"
 profile = "release"
 
@@ -37,7 +35,6 @@ memory_limit = 268435456
 [workloads.products]
 kind = "service"
 repository = "../sample-wasi-http-rust"
-artifact = "../sample-wasi-http-rust/target/wasm32-wasip2/release/sample_wasi_http_rust12312313.wassm"
 enabled = true
 instances = 1
 
@@ -57,7 +54,6 @@ memory_limit = 268435456
 [workloads.orders]
 kind = "service"
 repository = "../sample-wasi-http-rust"
-artifact = "../sample-wasi-http-rust/target/wasm32-wasip2/release/sample_wasi_http_rust.wasm"
 enabled = true
 instances = 1
 
@@ -77,7 +73,6 @@ memory_limit = 268435456
 [workloads.payments]
 kind = "service"
 repository = "../sample-wasi-http-rust"
-artifact = "../sample-wasi-http-rust/target/wasm32-wasip2/release/sample_wasi_http_rust.wasm"
 enabled = true
 instances = 1
 
@@ -97,7 +92,6 @@ memory_limit = 268435456
 [workloads.notifications]
 kind = "service"
 repository = "../sample-wasi-http-rust"
-artifact = "../sample-wasi-http-rust/target/wasm32-wasip2/release/sample_wasi_http_rust.wasm"
 enabled = true
 instances = 1
 

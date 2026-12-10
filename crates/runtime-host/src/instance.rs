@@ -6,7 +6,6 @@ use std::{
     },
 };
 
-use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Request, Response, Uri, header::HeaderValue};
 use serde_json::json;

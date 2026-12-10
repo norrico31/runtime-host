@@ -1,57 +1,13 @@
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     fs::{self, File},
-    hash::Hash,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
 use wasmtime::{Engine, component::Component};
 
 use crate::config::{BuildConfig, BuildDriver, RuntimeConfig, WorkloadConfig};
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CargoBuildKey {
-    manifest: PathBuf,
-    target: Option<String>,
-    profile: Option<String>,
-    package: Option<String>,
-    features: Vec<String>,
-    no_default_features: bool,
-    locked: bool,
-}
-
-fn cargo_build_key(workload_name: &str, build: &BuildConfig) -> wasmtime::Result<CargoBuildKey> {
-    let manifest = build.manifest.as_ref().ok_or_else(|| {
-        wasmtime::Error::msg(format!(
-            "Cargo build for workload '{}' requires a manifest path",
-            workload_name
-        ))
-    })?;
-
-    let manifest = manifest.canonicalize().map_err(|err| {
-        wasmtime::Error::msg(format!(
-            "Unable to resolve Cargo manifest for workload '{}': {}: {}",
-            workload_name,
-            manifest.display(),
-            err
-        ))
-    })?;
-
-    let mut features = build.features.clone();
-    features.sort();
-    features.dedup();
-
-    Ok(CargoBuildKey {
-        manifest,
-        target: build.target.clone(),
-        profile: build.profile.clone(),
-        package: build.package.clone(),
-        features,
-        no_default_features: build.no_default_features,
-        locked: build.locked,
-    })
-}
 
 pub struct PreflightedWorkload {
     pub workload_name: String,
@@ -61,32 +17,28 @@ pub struct PreflightedWorkload {
     pub component: Component,
 }
 
-pub fn build_configured_artifacts(config: &RuntimeConfig) -> wasmtime::Result<()> {
+fn build_output_directory(workload_name: &str) -> PathBuf {
+    PathBuf::from(".runtime-host")
+        .join("build")
+        .join(workload_name)
+}
+
+fn build_output_path(workload_name: &str) -> PathBuf {
+    build_output_directory(workload_name).join(format!("{workload_name}.wasm"))
+}
+
+pub fn build_configured_artifacts(
+    config: &RuntimeConfig,
+) -> wasmtime::Result<BTreeMap<String, PathBuf>> {
     println!("Starting host-managed workload build pipeline...");
 
-    // Startup-scoped cache: identical Cargo configurations share one build.
-    let mut cargo_artifacts: HashMap<CargoBuildKey, PathBuf> = HashMap::new();
+    let mut artifacts = BTreeMap::new();
 
     for (name, workload) in &config.workloads {
         if !workload.enabled {
             println!("Skipping disabled workload: {name}");
             continue;
         }
-
-        let Some(build) = &workload.build else {
-            println!(
-                "No build configuration for workload '{}'; using existing artifact.",
-                name
-            );
-            continue;
-        };
-
-        println!(
-            "Preparing workload build: name={} driver={:?} repository={}",
-            name,
-            build.driver,
-            workload.repository.display()
-        );
 
         if !workload.repository.is_dir() {
             return Err(wasmtime::Error::msg(format!(
@@ -96,115 +48,95 @@ pub fn build_configured_artifacts(config: &RuntimeConfig) -> wasmtime::Result<()
             )));
         }
 
-        if let Some(parent) = workload.artifact.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                wasmtime::Error::msg(format!(
-                    "Unable to create artifact directory '{}': {}",
-                    parent.display(),
-                    err
-                ))
-            })?;
-        }
-
-        let mut cargo_key_for_cache = None;
-
-        match build.driver {
-            BuildDriver::Cargo => {
-                let key = cargo_build_key(name, build)?;
-
-                if let Some(shared_artifact) = cargo_artifacts.get(&key) {
-                    println!(
-                        "Reusing shared Cargo artifact: workload={} source={}",
-                        name,
-                        shared_artifact.display()
-                    );
-
-                    copy_artifact(name, shared_artifact, &workload.artifact)?;
-                } else {
-                    println!(
-                        "Building unique Cargo configuration: workload={} manifest={}",
-                        name,
-                        key.manifest.display()
-                    );
-
-                    build_cargo_workload(name, workload, build)?;
-                }
-
-                cargo_key_for_cache = Some(key);
-            }
-
-            BuildDriver::Command => {
-                // Command builds are intentionally not deduplicated because
-                // their environment contains workload-specific values.
-                build_command_workload(name, workload, build)?;
-            }
-        }
-
-        if !workload.artifact.is_file() {
-            return Err(wasmtime::Error::msg(format!(
-                "Build completed for workload '{}', but the configured WASM artifact was not produced: {}",
+        let output_dir = build_output_directory(name);
+        fs::create_dir_all(&output_dir).map_err(|err| {
+            wasmtime::Error::msg(format!(
+                "Unable to create build output directory for workload '{}': {}: {}",
                 name,
-                workload.artifact.display()
+                output_dir.display(),
+                err
+            ))
+        })?;
+
+        let expected_output = build_output_path(name);
+
+        println!(
+            "Preparing workload build: name={} driver={:?} repository={} output={}",
+            name,
+            workload.build.driver,
+            workload.repository.display(),
+            expected_output.display()
+        );
+
+        let generated_artifact = match workload.build.driver {
+            BuildDriver::Cargo => build_cargo_workload(name, workload, &workload.build)?,
+            BuildDriver::Command => build_command_workload(name, workload, &workload.build)?,
+        };
+
+        if !generated_artifact.is_file() {
+            return Err(wasmtime::Error::msg(format!(
+                "Build completed for workload '{}', but the WASM artifact does not exist: {}",
+                name,
+                generated_artifact.display()
             )));
         }
 
-        let metadata = fs::metadata(&workload.artifact).map_err(|err| {
+        let metadata = fs::metadata(&generated_artifact).map_err(|err| {
             wasmtime::Error::msg(format!(
-                "Unable to inspect artifact for workload '{}': {}: {}",
+                "Unable to inspect generated artifact for workload '{}': {}: {}",
                 name,
-                workload.artifact.display(),
+                generated_artifact.display(),
                 err
             ))
         })?;
 
         if metadata.len() == 0 {
             return Err(wasmtime::Error::msg(format!(
-                "Build produced an empty artifact for workload '{}': {}",
+                "Build produced an empty WASM artifact for workload '{}': {}",
                 name,
-                workload.artifact.display()
+                generated_artifact.display()
             )));
         }
 
-        // Cache only after the artifact has been successfully produced
-        // and validated. The first workload's artifact becomes the source
-        // for subsequent workloads with the same Cargo build key.
-        if let Some(key) = cargo_key_for_cache {
-            cargo_artifacts
-                .entry(key)
-                .or_insert_with(|| workload.artifact.clone());
-        }
+        copy_artifact(name, &generated_artifact, &expected_output)?;
+
+        artifacts.insert(name.clone(), expected_output.clone());
 
         println!(
             "Build artifact ready: workload={} artifact={} size={} bytes",
             name,
-            workload.artifact.display(),
+            expected_output.display(),
             metadata.len()
         );
     }
 
+    if artifacts.is_empty() {
+        return Err(wasmtime::Error::msg(
+            "Build pipeline failed: no enabled workload artifacts were produced",
+        ));
+    }
+
     println!(
-        "Host-managed workload build pipeline completed: {} unique Cargo build configuration(s).",
-        cargo_artifacts.len()
+        "Host-managed workload build pipeline completed: {} artifact(s) produced.",
+        artifacts.len()
     );
 
-    Ok(())
+    Ok(artifacts)
 }
 
 fn build_cargo_workload(
     name: &str,
     workload: &WorkloadConfig,
     build: &BuildConfig,
-) -> wasmtime::Result<()> {
-    let manifest = build.manifest.as_ref().ok_or_else(|| {
-        wasmtime::Error::msg(format!(
-            "Cargo build for workload '{}' requires a manifest path",
-            name
-        ))
-    })?;
+) -> wasmtime::Result<PathBuf> {
+    let manifest = build
+        .manifest
+        .clone()
+        .unwrap_or_else(|| workload.repository.join("Cargo.toml"));
 
     if !manifest.is_file() {
         return Err(wasmtime::Error::msg(format!(
-            "Build failed for workload '{}': Cargo manifest does not exist: {}",
+            "Cargo build failed for workload '{}': manifest does not exist: {}",
             name,
             manifest.display()
         )));
@@ -215,7 +147,7 @@ fn build_cargo_workload(
     command
         .arg("build")
         .arg("--manifest-path")
-        .arg(manifest)
+        .arg(&manifest)
         .arg("--message-format=json-render-diagnostics");
 
     if let Some(target) = &build.target {
@@ -242,6 +174,8 @@ fn build_cargo_workload(
         command.arg("--locked");
     }
 
+    command.current_dir(&workload.repository);
+
     let output = command.output().map_err(|err| {
         wasmtime::Error::msg(format!(
             "Unable to execute Cargo for workload '{}': {}. Ensure Cargo is installed and available in PATH.",
@@ -265,6 +199,7 @@ fn build_cargo_workload(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+
     let mut wasm_artifacts = Vec::<PathBuf>::new();
     let mut cdylib_artifacts = Vec::<PathBuf>::new();
 
@@ -292,7 +227,10 @@ fn build_cargo_workload(
 
             let path = PathBuf::from(filename);
 
-            if path.extension().is_some_and(|ext| ext == "wasm") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "wasm")
+            {
                 wasm_artifacts.push(path.clone());
 
                 if is_cdylib {
@@ -318,36 +256,47 @@ fn build_cargo_workload(
 
     if unique_candidates.len() != 1 {
         return Err(wasmtime::Error::msg(format!(
-            "Cargo build completed for workload '{}', but expected exactly one WASM artifact; found {}. Configure the correct package if this is a workspace.",
+            "Cargo build completed for workload '{}', but expected exactly one WASM artifact; found {}. Configure build.package if this is a workspace.",
             name,
             unique_candidates.len()
         )));
     }
 
-    let generated = &unique_candidates[0];
+    let generated = unique_candidates.remove(0);
 
     if !generated.is_file() {
         return Err(wasmtime::Error::msg(format!(
-            "Cargo reported an artifact that does not exist for workload '{}': {}",
+            "Cargo reported a WASM artifact that does not exist for workload '{}': {}",
             name,
             generated.display()
         )));
     }
 
-    copy_artifact(name, generated, &workload.artifact)
+    Ok(generated)
 }
 
 fn build_command_workload(
     name: &str,
     workload: &WorkloadConfig,
     build: &BuildConfig,
-) -> wasmtime::Result<()> {
+) -> wasmtime::Result<PathBuf> {
     let executable = build.command.as_deref().ok_or_else(|| {
         wasmtime::Error::msg(format!(
             "Command build for workload '{}' requires a command",
             name
         ))
     })?;
+
+    let output_dir = build_output_directory(name);
+    fs::create_dir_all(&output_dir).map_err(|err| {
+        wasmtime::Error::msg(format!(
+            "Unable to create command build output directory '{}': {}",
+            output_dir.display(),
+            err
+        ))
+    })?;
+
+    let expected_output = build_output_path(name);
 
     let mut command = Command::new(executable);
 
@@ -356,7 +305,8 @@ fn build_command_workload(
         .args(&build.args)
         .env("RUNTIME_WORKLOAD_NAME", name)
         .env("RUNTIME_REPOSITORY", &workload.repository)
-        .env("RUNTIME_ARTIFACT", &workload.artifact);
+        .env("RUNTIME_OUTPUT_DIR", &output_dir)
+        .env("RUNTIME_ARTIFACT", &expected_output);
 
     let output = command.output().map_err(|err| {
         wasmtime::Error::msg(format!(
@@ -380,14 +330,51 @@ fn build_command_workload(
         )));
     }
 
+    // Preferred output: the exact path supplied through RUNTIME_ARTIFACT.
+    if expected_output.is_file() {
+        return Ok(expected_output);
+    }
+
+    // Otherwise, accept exactly one .wasm file in RUNTIME_OUTPUT_DIR.
+    let mut candidates = Vec::new();
+    collect_wasm_files(&output_dir, &mut candidates).map_err(|err| {
+        wasmtime::Error::msg(format!(
+            "Unable to inspect command build output for workload '{}': {}",
+            name, err
+        ))
+    })?;
+
+    if candidates.len() != 1 {
+        return Err(wasmtime::Error::msg(format!(
+            "Command build for workload '{}' must produce exactly one .wasm file in '{}'; found {}. Use the RUNTIME_ARTIFACT environment variable as the output path.",
+            name,
+            output_dir.display(),
+            candidates.len()
+        )));
+    }
+
+    Ok(candidates.remove(0))
+}
+
+fn collect_wasm_files(directory: &Path, results: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.is_dir() {
+            collect_wasm_files(&path, results)?;
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "wasm")
+        {
+            results.push(path);
+        }
+    }
+
     Ok(())
 }
 
-fn copy_artifact(
-    workload_name: &str,
-    source: &PathBuf,
-    destination: &PathBuf,
-) -> wasmtime::Result<()> {
+fn copy_artifact(workload_name: &str, source: &Path, destination: &Path) -> wasmtime::Result<()> {
     let same_file = source
         .canonicalize()
         .ok()
@@ -395,6 +382,16 @@ fn copy_artifact(
         .is_some_and(|(source, destination)| source == destination);
 
     if !same_file {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                wasmtime::Error::msg(format!(
+                    "Unable to create artifact destination directory '{}': {}",
+                    parent.display(),
+                    err
+                ))
+            })?;
+        }
+
         fs::copy(source, destination).map_err(|err| {
             wasmtime::Error::msg(format!(
                 "Unable to copy artifact for workload '{}' from '{}' to '{}': {}",
@@ -412,6 +409,7 @@ fn copy_artifact(
 pub fn preflight_components(
     engine: &Engine,
     config: &RuntimeConfig,
+    artifacts: &BTreeMap<String, PathBuf>,
 ) -> wasmtime::Result<Vec<PreflightedWorkload>> {
     println!("Starting workload artifact preflight...");
 
@@ -423,7 +421,12 @@ pub fn preflight_components(
             continue;
         }
 
-        let path = &workload.artifact;
+        let path = artifacts.get(name).ok_or_else(|| {
+            wasmtime::Error::msg(format!(
+                "Artifact preflight failed: no build artifact was registered for workload '{}'",
+                name
+            ))
+        })?;
 
         println!(
             "Checking WASM component: workload={} path={}",
@@ -431,7 +434,7 @@ pub fn preflight_components(
             path.display()
         );
 
-        let metadata = std::fs::metadata(path).map_err(|err| {
+        let metadata = fs::metadata(path).map_err(|err| {
             wasmtime::Error::msg(format!(
                 "Artifact preflight failed for workload '{}': cannot access '{}': {}",
                 name,

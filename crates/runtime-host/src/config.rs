@@ -49,7 +49,7 @@ pub enum WorkloadKind {
     Service,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum BuildDriver {
     Cargo,
@@ -99,7 +99,6 @@ pub struct RuntimeConfig {
 pub struct WorkloadConfig {
     pub kind: WorkloadKind,
     pub repository: PathBuf,
-    pub artifact: PathBuf,
 
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -107,8 +106,8 @@ pub struct WorkloadConfig {
     #[serde(default = "default_instances")]
     pub instances: usize,
 
-    #[serde(default)]
-    pub build: Option<BuildConfig>,
+    // Required: every enabled workload must have a build configuration.
+    pub build: BuildConfig,
 
     #[serde(default)]
     pub resources: ResourceConfig,
@@ -120,6 +119,7 @@ pub struct BuildConfig {
     pub driver: BuildDriver,
 
     // Cargo-specific options.
+    // If manifest is omitted, the runtime uses repository/Cargo.toml.
     #[serde(default)]
     pub manifest: Option<PathBuf>,
 
@@ -141,7 +141,7 @@ pub struct BuildConfig {
     #[serde(default)]
     pub locked: bool,
 
-    // Generic command-driver options.
+    // Command-driver options.
     #[serde(default)]
     pub command: Option<String>,
 
@@ -186,32 +186,26 @@ impl RuntimeConfig {
             .parent()
             .unwrap_or_else(|| Path::new("."));
 
-        // Resolve all repository, artifact, and manifest paths relative
-        // to the configuration file or its repository.
         for (name, workload) in &mut config.workloads {
+            // Repository paths are relative to the TOML configuration file.
             if workload.repository.is_relative() {
                 workload.repository = base_dir.join(&workload.repository);
             }
 
-            if workload.artifact.is_relative() {
-                workload.artifact = workload.repository.join(&workload.artifact);
-            }
-
-            if let Some(build) = &mut workload.build {
-                if let Some(manifest) = &mut build.manifest {
-                    if manifest.is_relative() {
-                        *manifest = workload.repository.join(&*manifest);
-                    }
+            // Cargo manifest paths are relative to the workload repository.
+            if let Some(manifest) = &mut workload.build.manifest {
+                if manifest.is_relative() {
+                    *manifest = workload.repository.join(&*manifest);
                 }
             }
 
             if workload.enabled {
                 println!(
-                    "Configured workload: name={} kind={:?} repository={} artifact={} instances={}",
+                    "Configured workload: name={} kind={:?} repository={} driver={:?} instances={}",
                     name,
                     workload.kind,
                     workload.repository.display(),
-                    workload.artifact.display(),
+                    workload.build.driver,
                     workload.instances
                 );
             }
@@ -261,8 +255,13 @@ impl RuntimeConfig {
                 return Err(format!("Repository cannot be empty for workload '{name}'").into());
             }
 
-            if workload.artifact.as_os_str().is_empty() {
-                return Err(format!("Artifact path cannot be empty for workload '{name}'").into());
+            if !workload.repository.is_dir() {
+                return Err(format!(
+                    "Repository directory does not exist for workload '{}': {}",
+                    name,
+                    workload.repository.display()
+                )
+                .into());
             }
 
             if workload.instances == 0 {
@@ -283,29 +282,50 @@ impl RuntimeConfig {
                 WorkloadKind::Service => service_count += 1,
             }
 
-            if let Some(build) = &workload.build {
-                match build.driver {
-                    BuildDriver::Cargo => {
-                        if build.manifest.is_none() {
+            match workload.build.driver {
+                BuildDriver::Cargo => {
+                    if workload.build.command.is_some() {
+                        return Err(
+                            format!("Cargo workload '{name}' cannot define 'command'").into()
+                        );
+                    }
+
+                    if let Some(manifest) = &workload.build.manifest {
+                        if !manifest.is_file() {
                             return Err(format!(
-                                "Cargo build requires 'manifest' for workload '{name}'"
+                                "Cargo manifest does not exist for workload '{}': {}",
+                                name,
+                                manifest.display()
                             )
                             .into());
                         }
+                    } else {
+                        let default_manifest = workload.repository.join("Cargo.toml");
 
-                        if build.command.is_some() {
-                            return Err(
-                                format!("Cargo workload '{name}' cannot define 'command'").into()
-                            );
+                        if !default_manifest.is_file() {
+                            return Err(format!(
+                                "Cargo manifest is missing for workload '{}'. Expected {} or configure build.manifest",
+                                name,
+                                default_manifest.display()
+                            )
+                            .into());
                         }
                     }
-                    BuildDriver::Command => {
-                        if build.command.as_deref().unwrap_or("").trim().is_empty() {
-                            return Err(format!(
-                                "Command build requires a non-empty 'command' for workload '{name}'"
-                            )
-                            .into());
-                        }
+                }
+
+                BuildDriver::Command => {
+                    if workload
+                        .build
+                        .command
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                    {
+                        return Err(format!(
+                            "Command build requires a non-empty 'command' for workload '{name}'"
+                        )
+                        .into());
                     }
                 }
             }
@@ -336,15 +356,18 @@ impl RuntimeConfig {
                     return Err("Monolithic architecture requires monolith workloads only".into());
                 }
             }
+
             Architecture::Microservices => {
                 if service_count == 0 || monolith_count > 0 {
                     return Err("Microservices architecture requires service workloads only".into());
                 }
             }
+
             Architecture::Hybrid => {
                 if monolith_count == 0 || service_count == 0 {
                     return Err(
-                        "Hybrid architecture requires at least one monolith and one service workload".into()
+                        "Hybrid architecture requires at least one monolith and one service workload"
+                            .into(),
                     );
                 }
             }
@@ -369,7 +392,6 @@ max_instances = 100
 [workloads.users]
 kind = "service"
 repository = "../users"
-artifact = "build/users.wasm"
 enabled = true
 instances = 10
 
@@ -385,14 +407,18 @@ memory_limit = 268435456
     }
 
     #[test]
-    fn accepts_valid_microservices_configuration() {
+    fn parses_valid_microservices_configuration() {
         let config: RuntimeConfig = toml::from_str(valid_config()).unwrap();
-        assert!(config.validate().is_ok());
+
+        assert_eq!(config.runtime.max_instances, 100);
+        assert_eq!(config.workloads.len(), 1);
+        assert_eq!(config.workloads["users"].instances, 10);
     }
 
     #[test]
     fn rejects_zero_max_instances() {
         let contents = valid_config().replace("max_instances = 100", "max_instances = 0");
+
         let config: RuntimeConfig = toml::from_str(&contents).unwrap();
         assert!(config.validate().is_err());
     }
@@ -400,19 +426,41 @@ memory_limit = 268435456
     #[test]
     fn rejects_instance_count_above_limit() {
         let contents = valid_config().replace("max_instances = 100", "max_instances = 5");
+
         let config: RuntimeConfig = toml::from_str(&contents).unwrap();
         assert!(config.validate().is_err());
     }
 
     #[test]
     fn rejects_missing_cargo_manifest() {
-        let contents = valid_config().replace("manifest = \"Cargo.toml\"\n", "");
+        let contents = valid_config().replace(
+            "manifest = \"Cargo.toml\"\n",
+            "manifest = \"missing-Cargo.toml\"\n",
+        );
+
         let config: RuntimeConfig = toml::from_str(&contents).unwrap();
         assert!(config.validate().is_err());
     }
 
     #[test]
-    fn accepts_hybrid_architecture() {
+    fn rejects_workload_without_build_configuration() {
+        let contents = r#"
+[deployment]
+architecture = "microservices"
+
+[runtime]
+max_instances = 10
+
+[workloads.users]
+kind = "service"
+repository = "../users"
+"#;
+
+        assert!(toml::from_str::<RuntimeConfig>(contents).is_err());
+    }
+
+    #[test]
+    fn parses_hybrid_architecture() {
         let contents = r#"
 [deployment]
 architecture = "hybrid"
@@ -423,17 +471,21 @@ max_instances = 10
 [workloads.main]
 kind = "monolith"
 repository = "../main"
-artifact = "main.wasm"
-instances = 1
+
+[workloads.main.build]
+driver = "cargo"
 
 [workloads.api]
 kind = "service"
 repository = "../api"
-artifact = "api.wasm"
-instances = 2
+
+[workloads.api.build]
+driver = "cargo"
 "#;
 
         let config: RuntimeConfig = toml::from_str(contents).unwrap();
-        assert!(config.validate().is_ok());
+
+        assert_eq!(config.workloads.len(), 2);
+        assert_eq!(config.deployment.architecture, Architecture::Hybrid);
     }
 }

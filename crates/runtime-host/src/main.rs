@@ -749,10 +749,10 @@ async fn main() -> Result<()> {
     println!("Wasmtime engine initialized successfully.");
 
     // PHASE 1: HOST-MANAGED ARTIFACT BUILD
-    artifact::build_configured_artifacts(&runtime_config)?;
+    let artifacts = artifact::build_configured_artifacts(&runtime_config)?;
 
-    // PHASE 2: COMPONENT ARTIFACT PREFLIGHT
-    let preflighted_workloads = artifact::preflight_components(&engine, &runtime_config)?;
+    let preflighted_workloads =
+        artifact::preflight_components(&engine, &runtime_config, &artifacts)?;
 
     println!(
         "Artifact preflight passed for {} workload(s).",
