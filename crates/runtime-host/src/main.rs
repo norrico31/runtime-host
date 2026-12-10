@@ -11,7 +11,11 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Response, body::Incoming, server::conn::http1};
 use serde_json::json;
 
+<<<<<<< Updated upstream
 use instance::{InstancePool, RequestCausalContext};
+=======
+use instance::{InstancePool, QueuedResponse, RequestCausalContext, RequestJob};
+>>>>>>> Stashed changes
 
 use std::{
     io::Read,
@@ -67,6 +71,151 @@ impl Server {
     ) -> Result<HostResponse> {
         // Only the gateway may access internal workload listeners.
 
+<<<<<<< Updated upstream
+=======
+        // Authenticate before consuming queue capacity.
+        if provided_token != Some(self.internal_token.as_str()) {
+            return Ok(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Full::new(Bytes::new()))
+                .expect("valid 403 response"));
+        }
+
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+
+        let Some(slot) = self.pool.select() else {
+            self.telemetry.record(
+                "request.failed",
+                &self.component,
+                None,
+                None,
+                json!({
+                    "method": method,
+                    "path": path,
+                    "reason": "no_healthy_instances"
+                }),
+            );
+
+            return Ok(service_unavailable("no healthy instances available"));
+        };
+
+        let instance_id = slot.id.clone();
+
+        let (response_tx, response_rx) =
+            tokio::sync::oneshot::channel::<std::result::Result<HostResponse, String>>();
+
+        let job = RequestJob {
+            request: req,
+            peer_addr,
+            local_addr,
+            response_tx,
+        };
+
+        // Non-blocking bounded admission.
+        // Full queue or closed worker means immediate rejection.
+        if slot.enqueue(job).is_err() {
+            self.telemetry.record(
+                "request.failed",
+                &self.component,
+                Some(&instance_id),
+                None,
+                json!({
+                    "method": method,
+                    "path": path,
+                    "reason": "request_queue_full",
+                    "queue_capacity": instance::MAX_QUEUED_REQUESTS
+                }),
+            );
+
+            return Ok(service_unavailable("instance request queue full"));
+        }
+
+        // Wait for this queued request to be processed by its worker.
+        match response_rx.await {
+            Ok(Ok(response)) => Ok(response),
+
+            Ok(Err(error)) => {
+                eprintln!(
+                    "Queued request execution failed: workload={} instance={} error={}",
+                    self.component, instance_id, error
+                );
+
+                Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::new()))
+                    .expect("valid 500 response"))
+            }
+
+            Err(_) => {
+                eprintln!(
+                    "Request worker stopped before responding: workload={} instance={}",
+                    self.component, instance_id
+                );
+
+                Ok(service_unavailable("request worker unavailable"))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // WORKER STARTUP
+    //
+    // One worker per persistent instance.
+    // Each worker consumes its instance's FIFO request queue.
+    // ------------------------------------------------------------
+
+    fn start_workers(self: &Arc<Self>) {
+        for slot in &self.pool.slots {
+            let server = Arc::clone(self);
+            let slot = Arc::clone(slot);
+
+            tokio::spawn(async move {
+                let Some(mut receiver) = slot.take_request_receiver().await else {
+                    eprintln!("Request worker receiver already taken: {}", slot.id);
+                    return;
+                };
+
+                println!(
+                    "Request queue worker started: instance={} capacity={}",
+                    slot.id,
+                    instance::MAX_QUEUED_REQUESTS
+                );
+
+                while let Some(job) = receiver.recv().await {
+                    let response = server
+                        .process_request(
+                            Arc::clone(&slot),
+                            job.request,
+                            job.peer_addr,
+                            job.local_addr,
+                        )
+                        .await
+                        .map_err(|error| error.to_string());
+
+                    let _ = job.response_tx.send(response);
+                }
+
+                eprintln!("Request queue worker stopped: {}", slot.id);
+            });
+        }
+    }
+
+    // ------------------------------------------------------------
+    // REQUEST EXECUTION
+    //
+    // This contains the original WASM execution logic.
+    // It is called only by the instance's queue worker.
+    // ------------------------------------------------------------
+
+    async fn process_request(
+        &self,
+        slot: Arc<instance::InstanceSlot>,
+        req: hyper::Request<Incoming>,
+        peer_addr: SocketAddr,
+        local_addr: SocketAddr,
+    ) -> Result<HostResponse> {
+>>>>>>> Stashed changes
         let trace_id = req
             .headers()
             .get("x-runtime-trace-id")
@@ -171,8 +320,13 @@ impl Server {
             }),
         );
 
+<<<<<<< Updated upstream
         // Requests assigned to the same persistent instance are serialized.
         // Other instances can continue executing independently.
+=======
+        // Persistent Store: one request at a time per instance.
+        // FIFO worker execution prevents concurrent access to this Store.
+>>>>>>> Stashed changes
         let mut runtime = Arc::clone(&slot.runtime).lock_owned().await;
 
         // Make the current request's causal context available to WASI HTTP hooks.
@@ -232,7 +386,10 @@ impl Server {
             let store = &mut runtime.store;
             let proxy = &runtime.proxy;
 
+<<<<<<< Updated upstream
             // Refresh the epoch deadline for every request on this persistent Store.
+=======
+>>>>>>> Stashed changes
             store.set_epoch_deadline(instance::EPOCH_DEADLINE_TICKS as u64);
 
             let execution_result = proxy
@@ -242,6 +399,10 @@ impl Server {
             store.data_mut().clear_request_context();
 
             let execution_wall_duration_us = execution_started.elapsed().as_micros();
+<<<<<<< Updated upstream
+=======
+
+>>>>>>> Stashed changes
             let fuel_remaining = store.get_fuel().ok();
 
             let fuel_consumed = if execution_result.is_ok() {
@@ -273,6 +434,7 @@ impl Server {
 
             let memory_after = memory_metrics.snapshot();
 
+<<<<<<< Updated upstream
             let memory_growth_denied =
                 memory_after.denied_growth_attempts > memory_before.denied_growth_attempts;
 
@@ -340,15 +502,56 @@ impl Server {
                                         instance::MAX_ADAPTIVE_MEMORY_BYTES
                             }),
                         );
+=======
+            let adaptive_growth_delta = memory_after
+                .adaptive_growths
+                .saturating_sub(memory_before.adaptive_growths);
 
-                        eprintln!(
-                            "Instance {} remains unhealthy: adaptive memory ceiling reached",
-                            execution_instance_id
-                        );
-                    }
-                }
+            if adaptive_growth_delta > 0 {
+                execution_telemetry.record(
+                    "resource.memory.reconfigured",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "reconfiguration_type": "pre_growth_adaptive_memory_expansion",
+                        "intervention_timing": "before_guest_memory_growth",
+
+                        "previous_limit_bytes":
+                            memory_after.last_growth_previous_limit_bytes,
+
+                            "new_limit_bytes":
+                                memory_after.last_growth_new_limit_bytes,
+
+                                "growth_bytes":
+                                    memory_after.last_growth_new_limit_bytes
+                                    .saturating_sub(
+                                        memory_after.last_growth_previous_limit_bytes
+                                    ),
+
+                                    "guest_requested_bytes":
+                                        memory_after.last_growth_requested_bytes,
+
+                                        "adaptive_growths_during_request":
+                                            adaptive_growth_delta,
+
+                                            "instance_id": &execution_instance_id,
+                                            "instance_replaced": false,
+                                            "store_replaced": false,
+                                            "component_replaced": false,
+>>>>>>> Stashed changes
+
+                                            "growth_approved_before_guest_operation": true
+                    }),
+                );
+
+                eprintln!(
+                    "Instance {} adaptive memory allowance increased: {} MiB -> {} MiB",
+                    execution_instance_id,
+                    memory_after.last_growth_previous_limit_bytes / (1024 * 1024),
+                    memory_after.last_growth_new_limit_bytes / (1024 * 1024)
+                );
             }
-
             execution_telemetry.record(
                 "resource.memory.observed",
                 &execution_component,
@@ -358,6 +561,7 @@ impl Server {
                     "configured_limit_bytes": memory_after.configured_limit_bytes,
                     "largest_observed_linear_memory_bytes":
                         memory_after.largest_observed_linear_memory_bytes,
+<<<<<<< Updated upstream
                         "peak_linear_memory_bytes":
                             memory_after.peak_linear_memory_bytes,
                             "growth_attempts_total": memory_after.growth_attempts,
@@ -372,6 +576,25 @@ impl Server {
                                     "parent_span_id": &execution_parent_span_id,
                                     "caller_service": &execution_caller_service,
                                     "caller_instance": &execution_caller_instance
+=======
+                    "peak_linear_memory_bytes":
+                        memory_after.peak_linear_memory_bytes,
+                    "growth_attempts_total":
+                        memory_after.growth_attempts,
+                    "denied_growth_attempts_total":
+                        memory_after.denied_growth_attempts,
+                    "allocation_failures_total":
+                        memory_after.allocation_failures,
+                    "trace_id": &execution_trace_id,
+                    "span_id": &execution_span_id,
+                    "parent_span_id": &execution_parent_span_id,
+                    "caller_service": &execution_caller_service,
+                    "caller_instance": &execution_caller_instance,
+                    "adaptive_growths_total": memory_after.adaptive_growths,
+                    "last_growth_previous_limit_bytes": memory_after.last_growth_previous_limit_bytes,
+                    "last_growth_new_limit_bytes": memory_after.last_growth_new_limit_bytes,
+                    "last_growth_requested_bytes": memory_after.last_growth_requested_bytes,
+>>>>>>> Stashed changes
                 }),
             );
 
@@ -388,9 +611,18 @@ impl Server {
                     Some(&execution_request_id),
                     json!({
                         "denied_attempts_during_request": denied_delta,
+<<<<<<< Updated upstream
                         "configured_limit_bytes": memory_after.configured_limit_bytes,
                         "last_denied_current_bytes": memory_after.last_denied_current_bytes,
                         "last_denied_requested_bytes": memory_after.last_denied_requested_bytes,
+=======
+                        "configured_limit_bytes":
+                            memory_after.configured_limit_bytes,
+                        "last_denied_current_bytes":
+                            memory_after.last_denied_current_bytes,
+                        "last_denied_requested_bytes":
+                            memory_after.last_denied_requested_bytes,
+>>>>>>> Stashed changes
                         "trace_id": &execution_trace_id,
                         "span_id": &execution_span_id
                     }),
@@ -409,8 +641,15 @@ impl Server {
                     Some(&execution_instance_id),
                     Some(&execution_request_id),
                     json!({
+<<<<<<< Updated upstream
                         "allocation_failures_during_request": allocation_failure_delta,
                         "configured_limit_bytes": memory_after.configured_limit_bytes,
+=======
+                        "allocation_failures_during_request":
+                            allocation_failure_delta,
+                        "configured_limit_bytes":
+                            memory_after.configured_limit_bytes,
+>>>>>>> Stashed changes
                         "trace_id": &execution_trace_id,
                         "span_id": &execution_span_id
                     }),
@@ -423,8 +662,11 @@ impl Server {
         let abort_handle = task.abort_handle();
 
         let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
+<<<<<<< Updated upstream
             // Monitor both events. If the guest execution fails before producing
             // an HTTP response, handle the Wasmtime error immediately.
+=======
+>>>>>>> Stashed changes
             let response = tokio::select! {
                 biased;
 
@@ -436,6 +678,7 @@ impl Server {
                             match task.await {
                                 Ok((Err(execution_error), _, _)) => {
                                     return Err(execution_error);
+<<<<<<< Updated upstream
                                 }
 
                                 Ok((Ok(()), _, _)) => {
@@ -471,6 +714,49 @@ impl Server {
                                 }
                             }
                         }
+=======
+                                }
+
+                                Ok((Ok(()), _, _)) => {
+                                    return Err(wasmtime::Error::msg(
+                                        format!(
+                                            "Guest HTTP response error: {response_error:?}"
+                                        )
+                                    ));
+                                }
+
+                                Err(join_error) => {
+                                    return Err(wasmtime::Error::msg(
+                                        format!(
+                                            "Guest execution task failed: {join_error}"
+                                        )
+                                    ));
+                                }
+                            }
+                        }
+
+                        Err(_) => {
+                            match task.await {
+                                Ok((Err(execution_error), _, _)) => {
+                                    return Err(execution_error);
+                                }
+
+                                Ok((Ok(()), _, _)) => {
+                                    return Err(wasmtime::Error::msg(
+                                        "Guest finished without setting an HTTP response"
+                                    ));
+                                }
+
+                                Err(join_error) => {
+                                    return Err(wasmtime::Error::msg(
+                                        format!(
+                                            "Guest execution task failed: {join_error}"
+                                        )
+                                    ));
+                                }
+                            }
+                        }
+>>>>>>> Stashed changes
                     }
                 }
 
@@ -482,21 +768,36 @@ impl Server {
 
                         Ok((Ok(()), _, _)) => {
                             return Err(wasmtime::Error::msg(
+<<<<<<< Updated upstream
                                     "Guest execution completed without an HTTP response"
+=======
+                                "Guest execution completed without an HTTP response"
+>>>>>>> Stashed changes
                             ));
                         }
 
                         Err(join_error) => {
+<<<<<<< Updated upstream
                             return Err(wasmtime::Error::msg(format!(
                                         "Guest execution task failed: {join_error}"
                             )));
+=======
+                            return Err(wasmtime::Error::msg(
+                                format!(
+                                    "Guest execution task failed: {join_error}"
+                                )
+                            ));
+>>>>>>> Stashed changes
                         }
                     }
                 }
             };
 
+<<<<<<< Updated upstream
             // Collect the response body while the execution task still owns
             // exclusive access to the persistent Store.
+=======
+>>>>>>> Stashed changes
             let (parts, body) = response.into_parts();
 
             let collected = match body.collect().await {
@@ -533,6 +834,10 @@ impl Server {
         match result {
             Ok(Ok(response)) => {
                 let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
+<<<<<<< Updated upstream
+=======
+
+>>>>>>> Stashed changes
                 let status = response.status().as_u16();
                 let duration_us = started.elapsed().as_micros();
 
@@ -575,7 +880,10 @@ impl Server {
                 let event_type = classify_runtime_error(&err);
                 let message = err.to_string();
 
+<<<<<<< Updated upstream
                 // Layer 2: Diagnose the runtime failure.
+=======
+>>>>>>> Stashed changes
                 diagnosis::DiagnosisEngine::new().diagnose_and_record(
                     &self.telemetry,
                     event_type,
@@ -589,6 +897,7 @@ impl Server {
                         "parent_span_id": &parent_span_id
                     }),
                 );
+<<<<<<< Updated upstream
 
                 // Layer 3 investigate instance failure (initiate reconfiguration)
                 // create a vec for bound buffer request queue (for incoming request)
@@ -597,6 +906,8 @@ impl Server {
                 // assert madvise (free | dontneed memory) (note this will panic the runtime engine(MUST AVOID)
                 // verify recovery validation
                 // process bound buffer requests thru concurrent async futures
+=======
+>>>>>>> Stashed changes
 
                 slot.mark_unhealthy();
 
@@ -689,6 +1000,13 @@ impl Server {
     }
 }
 
+<<<<<<< Updated upstream
+=======
+// ------------------------------------------------------------
+// HTTP LISTENER
+// ------------------------------------------------------------
+
+>>>>>>> Stashed changes
 async fn serve_listener(listener: TcpListener, server: Arc<Server>) -> Result<()> {
     loop {
         let local_addr = listener.local_addr()?;
@@ -744,6 +1062,10 @@ async fn main() -> Result<()> {
 
     // Initialize internal gateway access token.
     let mut token_bytes = [0u8; 32];
+<<<<<<< Updated upstream
+=======
+
+>>>>>>> Stashed changes
     std::fs::File::open("/dev/urandom")?.read_exact(&mut token_bytes)?;
 
     let internal_token = Arc::new(
@@ -766,8 +1088,15 @@ async fn main() -> Result<()> {
     // PHASE 1: HOST-MANAGED ARTIFACT BUILD
     artifact::build_configured_artifacts(&runtime_config)?;
 
+<<<<<<< Updated upstream
     // PHASE 2: COMPONENT ARTIFACT PREFLIGHT
     let preflighted_workloads = artifact::preflight_components(&engine, &runtime_config)?;
+=======
+    let artifacts = artifact::build_configured_artifacts(&runtime_config)?;
+
+    let preflighted_workloads =
+        artifact::preflight_components(&engine, &runtime_config, &artifacts)?;
+>>>>>>> Stashed changes
 
     println!(
         "Artifact preflight passed for {} workload(s).",
@@ -831,6 +1160,11 @@ async fn main() -> Result<()> {
     let mut services = Vec::new();
     let mut service_registry = network::ServiceRegistry::new();
 
+<<<<<<< Updated upstream
+=======
+    let mut service_registry = network::ServiceRegistry::new();
+
+>>>>>>> Stashed changes
     for (workload_name, artifact_path, instance_count, memory_limit, pre) in prepared_workloads {
         let pool = Arc::new(
             InstancePool::create(
@@ -851,6 +1185,10 @@ async fn main() -> Result<()> {
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
+<<<<<<< Updated upstream
+=======
+
+>>>>>>> Stashed changes
         let address = listener.local_addr()?;
 
         let server = Arc::new(Server {
@@ -911,9 +1249,20 @@ async fn main() -> Result<()> {
             let gateway =
                 gateway::Gateway::new(Arc::clone(&service_registry), Arc::clone(&internal_token))?;
 
+<<<<<<< Updated upstream
             let listener =
                 TcpListener::bind((gateway_config.host.as_str(), gateway_config.port)).await?;
 
+=======
+    let gateway_listener = if let Some(gateway_config) = &runtime_config.gateway {
+        if gateway_config.enabled {
+            let gateway =
+                gateway::Gateway::new(Arc::clone(&service_registry), Arc::clone(&internal_token))?;
+
+            let listener =
+                TcpListener::bind((gateway_config.host.as_str(), gateway_config.port)).await?;
+
+>>>>>>> Stashed changes
             println!(
                 "Default gateway listening on http://{}:{}",
                 gateway_config.host, gateway_config.port
