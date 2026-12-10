@@ -24,11 +24,8 @@ use std::{
 };
 
 use telemetry::Telemetry;
-
 use tokio::net::TcpListener;
-
 use wasmtime::{Engine, Result, component::Linker};
-
 use wasmtime_wasi_http::{
     WasiHttpView,
     io::TokioIo,
@@ -39,14 +36,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
 type HostResponse = Response<Full<Bytes>>;
-
-fn json_response(status: StatusCode, body: &'static str) -> HostResponse {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .expect("valid HTTP response")
-}
 
 fn classify_runtime_error(err: &wasmtime::Error) -> &'static str {
     match err.downcast_ref::<wasmtime::Trap>() {
@@ -73,8 +62,6 @@ impl Server {
         peer_addr: SocketAddr,
         local_addr: SocketAddr,
     ) -> Result<HostResponse> {
-        // Only the gateway may access internal workload listeners.
-
         let trace_id = req
             .headers()
             .get("x-runtime-trace-id")
@@ -110,7 +97,7 @@ impl Server {
 
         if provided_token != Some(self.internal_token.as_str()) {
             return Ok(Response::builder()
-                .status(hyper::StatusCode::FORBIDDEN)
+                .status(StatusCode::FORBIDDEN)
                 .body(Full::new(Bytes::new()))
                 .expect("valid 403 response"));
         }
@@ -147,16 +134,19 @@ impl Server {
                 }),
             );
 
-            return Ok(json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"error":"no healthy instances available"}"#,
-            ));
+            return Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"error":"no healthy instances available"}"#,
+                )))
+                .expect("valid 503 response"));
         };
 
         let instance_id = slot.id.clone();
 
-        // Acquire an admission permit before waiting for the Store lock.
-        // The permit stays alive until this handle() call returns.
+        // Bounded request admission.
+        // The permit remains alive until this handle() call finishes.
         let Some(_request_permit) = slot.try_acquire_request() else {
             self.telemetry.record(
                 "request.failed",
@@ -167,6 +157,7 @@ impl Server {
                     "method": method,
                     "path": path,
                     "reason": "request_queue_full",
+                    "queue_capacity": instance::MAX_ADMITTED_REQUESTS,
                     "trace_id": &trace_id,
                     "span_id": &span_id,
                     "parent_span_id": &parent_span_id,
@@ -175,12 +166,14 @@ impl Server {
                 }),
             );
 
-            return Ok(json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"error":"instance request queue full"}"#,
-            ));
+            return Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"error":"instance request queue full"}"#,
+                )))
+                .expect("valid 503 response"));
         };
-        let instance_id = slot.id.clone();
 
         self.telemetry.record(
             "request.started",
@@ -194,8 +187,6 @@ impl Server {
                 "source_port": peer_addr.port(),
                 "destination_ip": local_addr.ip().to_string(),
                 "destination_port": local_addr.port(),
-
-                // Layer 2: Causal context
                 "trace_id": &trace_id,
                 "span_id": &span_id,
                 "parent_span_id": &parent_span_id,
@@ -204,11 +195,9 @@ impl Server {
             }),
         );
 
-        // Requests assigned to the same persistent instance are serialized.
-        // Other instances can continue executing independently.
+        // Same-instance requests are serialized by the persistent Store mutex.
         let mut runtime = Arc::clone(&slot.runtime).lock_owned().await;
 
-        // Make the current request's causal context available to WASI HTTP hooks.
         runtime
             .store
             .data_mut()
@@ -220,9 +209,9 @@ impl Server {
                 caller_service: caller_service.clone(),
                 caller_instance: caller_instance.clone(),
             });
+
         runtime.store.set_fuel(instance::WASM_FUEL_BUDGET)?;
 
-        // Create request resources inside the existing Store.
         let incoming = runtime
             .store
             .data_mut()
@@ -237,7 +226,6 @@ impl Server {
             .http()
             .new_response_outparam(sender)?;
 
-        // Capture the per-instance metrics before guest execution.
         let memory_metrics = Arc::clone(&slot.memory_metrics);
         let memory_before = memory_metrics.snapshot();
         let execution_slot = Arc::clone(&slot);
@@ -247,16 +235,11 @@ impl Server {
         let execution_instance_id = instance_id.clone();
         let execution_request_id = request_id.clone();
 
-        // Layer 2: Preserve causal context inside the execution task.
         let execution_trace_id = trace_id.clone();
         let execution_span_id = span_id.clone();
         let execution_parent_span_id = parent_span_id.clone();
         let execution_caller_service = caller_service.clone();
         let execution_caller_instance = caller_instance.clone();
-
-        // This task owns the Store lock for the entire guest execution.
-        // It returns the original Wasmtime error without converting it
-        // into a generic oneshot error.
 
         let mut task = tokio::spawn(async move {
             let execution_started = Instant::now();
@@ -265,16 +248,17 @@ impl Server {
             let store = &mut runtime.store;
             let proxy = &runtime.proxy;
 
-            // Refresh the epoch deadline for every request on this persistent Store.
             store.set_epoch_deadline(instance::EPOCH_DEADLINE_TICKS as u64);
 
             let execution_result = proxy
                 .wasi_http_incoming_handler()
                 .call_handle(&mut *store, incoming, out)
                 .await;
+
             store.data_mut().clear_request_context();
 
             let execution_wall_duration_us = execution_started.elapsed().as_micros();
+
             let fuel_remaining = store.get_fuel().ok();
 
             let fuel_consumed = if execution_result.is_ok() {
@@ -294,8 +278,6 @@ impl Server {
                     "fuel_consumed": fuel_consumed,
                     "fuel_measurement_reliable": execution_result.is_ok(),
                     "execution_wall_duration_us": execution_wall_duration_us,
-
-                    // Layer 2: Causal context
                     "trace_id": &execution_trace_id,
                     "span_id": &execution_span_id,
                     "parent_span_id": &execution_parent_span_id,
@@ -310,8 +292,6 @@ impl Server {
                 memory_after.denied_growth_attempts > memory_before.denied_growth_attempts;
 
             if memory_growth_denied {
-                // Quarantine the existing instance while its resource limit
-                // is being reconfigured.
                 execution_slot.mark_unhealthy();
 
                 let next_limit = instance::calculate_next_memory_limit(
@@ -321,8 +301,6 @@ impl Server {
 
                 match next_limit {
                     Some(new_limit_bytes) => {
-                        // Update the limiter used by this existing Store.
-                        // No Store or Component Instance replacement occurs.
                         memory_metrics.set_configured_limit(new_limit_bytes);
 
                         execution_telemetry.record(
@@ -336,16 +314,14 @@ impl Server {
                                 "new_limit_bytes": new_limit_bytes,
                                 "growth_bytes": new_limit_bytes
                                     - memory_after.configured_limit_bytes,
-                                    "denied_requested_bytes":
-                                        memory_after.last_denied_requested_bytes,
-                                        "instance_id": &execution_instance_id,
-                                        "instance_replaced": false,
-                                        "store_replaced": false
+                                "denied_requested_bytes":
+                                    memory_after.last_denied_requested_bytes,
+                                "instance_id": &execution_instance_id,
+                                "instance_replaced": false,
+                                "store_replaced": false
                             }),
                         );
 
-                        // The new limit is active for future memory growth.
-                        // Restore the same instance to service.
                         execution_slot.mark_healthy();
 
                         eprintln!(
@@ -357,8 +333,6 @@ impl Server {
                     }
 
                     None => {
-                        // Do not restore an instance when the requested size
-                        // exceeds the adaptive memory ceiling.
                         execution_telemetry.record(
                             "instance.unhealthy",
                             &execution_component,
@@ -369,8 +343,8 @@ impl Server {
                                 "configured_limit_bytes": memory_after.configured_limit_bytes,
                                 "requested_bytes":
                                     memory_after.last_denied_requested_bytes,
-                                    "adaptive_memory_ceiling_bytes":
-                                        instance::MAX_ADAPTIVE_MEMORY_BYTES
+                                "adaptive_memory_ceiling_bytes":
+                                    instance::MAX_ADAPTIVE_MEMORY_BYTES
                             }),
                         );
 
@@ -391,20 +365,18 @@ impl Server {
                     "configured_limit_bytes": memory_after.configured_limit_bytes,
                     "largest_observed_linear_memory_bytes":
                         memory_after.largest_observed_linear_memory_bytes,
-                        "peak_linear_memory_bytes":
-                            memory_after.peak_linear_memory_bytes,
-                            "growth_attempts_total": memory_after.growth_attempts,
-                            "denied_growth_attempts_total":
-                                memory_after.denied_growth_attempts,
-                                "allocation_failures_total":
-                                    memory_after.allocation_failures,
-
-                                    // Layer 2: Causal context
-                                    "trace_id": &execution_trace_id,
-                                    "span_id": &execution_span_id,
-                                    "parent_span_id": &execution_parent_span_id,
-                                    "caller_service": &execution_caller_service,
-                                    "caller_instance": &execution_caller_instance
+                    "peak_linear_memory_bytes":
+                        memory_after.peak_linear_memory_bytes,
+                    "growth_attempts_total": memory_after.growth_attempts,
+                    "denied_growth_attempts_total":
+                        memory_after.denied_growth_attempts,
+                    "allocation_failures_total":
+                        memory_after.allocation_failures,
+                    "trace_id": &execution_trace_id,
+                    "span_id": &execution_span_id,
+                    "parent_span_id": &execution_parent_span_id,
+                    "caller_service": &execution_caller_service,
+                    "caller_instance": &execution_caller_instance
                 }),
             );
 
@@ -422,8 +394,10 @@ impl Server {
                     json!({
                         "denied_attempts_during_request": denied_delta,
                         "configured_limit_bytes": memory_after.configured_limit_bytes,
-                        "last_denied_current_bytes": memory_after.last_denied_current_bytes,
-                        "last_denied_requested_bytes": memory_after.last_denied_requested_bytes,
+                        "last_denied_current_bytes":
+                            memory_after.last_denied_current_bytes,
+                        "last_denied_requested_bytes":
+                            memory_after.last_denied_requested_bytes,
                         "trace_id": &execution_trace_id,
                         "span_id": &execution_span_id
                     }),
@@ -442,8 +416,10 @@ impl Server {
                     Some(&execution_instance_id),
                     Some(&execution_request_id),
                     json!({
-                        "allocation_failures_during_request": allocation_failure_delta,
-                        "configured_limit_bytes": memory_after.configured_limit_bytes,
+                        "allocation_failures_during_request":
+                            allocation_failure_delta,
+                        "configured_limit_bytes":
+                            memory_after.configured_limit_bytes,
                         "trace_id": &execution_trace_id,
                         "span_id": &execution_span_id
                     }),
@@ -456,8 +432,6 @@ impl Server {
         let abort_handle = task.abort_handle();
 
         let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            // Monitor both events. If the guest execution fails before producing
-            // an HTTP response, handle the Wasmtime error immediately.
             let response = tokio::select! {
                 biased;
 
@@ -473,13 +447,13 @@ impl Server {
 
                                 Ok((Ok(()), _, _)) => {
                                     return Err(wasmtime::Error::msg(format!(
-                                                "Guest HTTP response error: {response_error:?}"
+                                        "Guest HTTP response error: {response_error:?}"
                                     )));
                                 }
 
                                 Err(join_error) => {
                                     return Err(wasmtime::Error::msg(format!(
-                                                "Guest execution task failed: {join_error}"
+                                        "Guest execution task failed: {join_error}"
                                     )));
                                 }
                             }
@@ -493,13 +467,13 @@ impl Server {
 
                                 Ok((Ok(()), _, _)) => {
                                     return Err(wasmtime::Error::msg(
-                                            "Guest finished without setting an HTTP response"
+                                        "Guest finished without setting an HTTP response"
                                     ));
                                 }
 
                                 Err(join_error) => {
                                     return Err(wasmtime::Error::msg(format!(
-                                                "Guest execution task failed: {join_error}"
+                                        "Guest execution task failed: {join_error}"
                                     )));
                                 }
                             }
@@ -515,21 +489,19 @@ impl Server {
 
                         Ok((Ok(()), _, _)) => {
                             return Err(wasmtime::Error::msg(
-                                    "Guest execution completed without an HTTP response"
+                                "Guest execution completed without an HTTP response"
                             ));
                         }
 
                         Err(join_error) => {
                             return Err(wasmtime::Error::msg(format!(
-                                        "Guest execution task failed: {join_error}"
+                                "Guest execution task failed: {join_error}"
                             )));
                         }
                     }
                 }
             };
 
-            // Collect the response body while the execution task still owns
-            // exclusive access to the persistent Store.
             let (parts, body) = response.into_parts();
 
             let collected = match body.collect().await {
@@ -591,8 +563,6 @@ impl Server {
                         } else {
                             "success"
                         },
-
-                        // Layer 2: Causal context
                         "trace_id": &trace_id,
                         "span_id": &span_id,
                         "parent_span_id": &parent_span_id,
@@ -608,7 +578,6 @@ impl Server {
                 let event_type = classify_runtime_error(&err);
                 let message = err.to_string();
 
-                // Layer 2: Diagnose the runtime failure.
                 diagnosis::DiagnosisEngine::new().diagnose_and_record(
                     &self.telemetry,
                     event_type,
@@ -623,14 +592,6 @@ impl Server {
                     }),
                 );
 
-                // Layer 3 investigate instance failure (initiate reconfiguration)
-                // create a vec for bound buffer request queue (for incoming request)
-                // get metadata and states by instance id
-                // pre-allocate / deallocate ram memory based on detection
-                // assert madvise (free | dontneed memory) (note this will panic the runtime engine(MUST AVOID)
-                // verify recovery validation
-                // process bound buffer requests thru concurrent async futures
-
                 slot.mark_unhealthy();
 
                 self.telemetry.record(
@@ -641,8 +602,6 @@ impl Server {
                     json!({
                         "error": message,
                         "instance_health": "unhealthy",
-
-                        // Layer 2: Causal context
                         "trace_id": &trace_id,
                         "span_id": &span_id,
                         "parent_span_id": &parent_span_id,
@@ -660,8 +619,6 @@ impl Server {
                         "method": method,
                         "path": path,
                         "error": message,
-
-                        // Layer 2: Causal context
                         "trace_id": &trace_id,
                         "span_id": &span_id,
                         "parent_span_id": &parent_span_id,
@@ -673,14 +630,12 @@ impl Server {
                 eprintln!("Instance {} marked unhealthy: {}", instance_id, message);
 
                 Ok(Response::builder()
-                    .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
                     .body(Full::new(Bytes::new()))
                     .expect("valid 500 response"))
             }
 
             Err(_) => {
-                // Never reuse an instance whose execution was cancelled
-                // by the request timeout.
                 abort_handle.abort();
                 slot.mark_unhealthy();
 
@@ -698,8 +653,6 @@ impl Server {
                         "duration_us": duration_us,
                         "reason": "wall_clock_timeout",
                         "instance_health": "unhealthy",
-
-                        // Layer 2: Causal context
                         "trace_id": &trace_id,
                         "span_id": &span_id,
                         "parent_span_id": &parent_span_id,
@@ -714,7 +667,7 @@ impl Server {
                 );
 
                 Ok(Response::builder()
-                    .status(hyper::StatusCode::GATEWAY_TIMEOUT)
+                    .status(StatusCode::GATEWAY_TIMEOUT)
                     .body(Full::new(Bytes::new()))
                     .expect("valid 504 response"))
             }
@@ -740,7 +693,7 @@ async fn serve_listener(listener: TcpListener, server: Arc<Server>) -> Result<()
                             eprintln!("component request failed: {err:#}");
 
                             Response::builder()
-                                .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
                                 .body(Full::new(Bytes::new()))
                                 .expect("valid 500 response")
                         }
@@ -775,7 +728,6 @@ async fn main() -> Result<()> {
 
     let telemetry = Arc::new(Telemetry::open("telemetry/events.jsonl")?);
 
-    // Initialize internal gateway access token.
     let mut token_bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut token_bytes)?;
 
@@ -889,7 +841,7 @@ async fn main() -> Result<()> {
         let server = Arc::new(Server {
             pool: Arc::clone(&pool),
             requests: AtomicU64::new(0),
-            request_sequence: AtomicU64::new(1),
+            request_sequence: AtomicU64::new(0),
             telemetry: Arc::clone(&telemetry),
             component: workload_name.clone(),
             internal_token: Arc::clone(&internal_token),
@@ -925,7 +877,6 @@ async fn main() -> Result<()> {
 
     let service_registry = Arc::new(service_registry);
 
-    // Configure every persistent instance with the completed service registry.
     for (_, _, server) in &services {
         server
             .pool

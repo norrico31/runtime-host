@@ -37,7 +37,7 @@ memory_limit = 268435456
 [workloads.products]
 kind = "service"
 repository = "../sample-wasi-http-rust"
-artifact = "../sample-wasi-http-rust/target/wasm32-wasip2/release/sample_wasi_http_rust.wasm"
+artifact = "../sample-wasi-http-rust/target/wasm32-wasip2/release/sample_wasi_http_rust12312313.wassm"
 enabled = true
 instances = 1
 
