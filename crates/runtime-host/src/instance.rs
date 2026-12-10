@@ -10,10 +10,10 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response, Uri, body::Incoming, header::HeaderValue};
 use serde_json::json;
 
-use tokio::sync::{mpsc, Mutex};
-use std::net::SocketAddr;
 use bytes::Bytes;
 use http_body_util::Full;
+use std::net::SocketAddr;
+use tokio::sync::{Mutex, mpsc};
 
 use wasmtime::component::ResourceTable;
 use wasmtime::{ResourceLimiter, Store};
@@ -69,6 +69,10 @@ pub struct MemoryMetricsSnapshot {
     pub growth_attempts: u64,
     pub denied_growth_attempts: u64,
     pub allocation_failures: u64,
+    pub adaptive_growths: u64,
+    pub last_growth_previous_limit_bytes: u64,
+    pub last_growth_new_limit_bytes: u64,
+    pub last_growth_requested_bytes: u64,
     pub last_denied_current_bytes: u64,
     pub last_denied_requested_bytes: u64,
 }
@@ -80,6 +84,12 @@ pub struct MemoryMetrics {
     growth_attempts: AtomicU64,
     denied_growth_attempts: AtomicU64,
     allocation_failures: AtomicU64,
+
+    adaptive_growths: AtomicU64,
+    last_growth_previous_limit_bytes: AtomicU64,
+    last_growth_new_limit_bytes: AtomicU64,
+    last_growth_requested_bytes: AtomicU64,
+
     last_denied_current_bytes: AtomicU64,
     last_denied_requested_bytes: AtomicU64,
 }
@@ -93,6 +103,12 @@ impl MemoryMetrics {
             growth_attempts: AtomicU64::new(0),
             denied_growth_attempts: AtomicU64::new(0),
             allocation_failures: AtomicU64::new(0),
+
+            adaptive_growths: AtomicU64::new(0),
+            last_growth_previous_limit_bytes: AtomicU64::new(0),
+            last_growth_new_limit_bytes: AtomicU64::new(0),
+            last_growth_requested_bytes: AtomicU64::new(0),
+
             last_denied_current_bytes: AtomicU64::new(0),
             last_denied_requested_bytes: AtomicU64::new(0),
         }
@@ -101,21 +117,33 @@ impl MemoryMetrics {
     pub fn snapshot(&self) -> MemoryMetricsSnapshot {
         MemoryMetricsSnapshot {
             configured_limit_bytes: self.configured_limit_bytes.load(Ordering::Acquire),
+
             largest_observed_linear_memory_bytes: self
                 .largest_observed_linear_memory_bytes
                 .load(Ordering::Acquire),
+
             peak_linear_memory_bytes: self.peak_linear_memory_bytes.load(Ordering::Acquire),
+
             growth_attempts: self.growth_attempts.load(Ordering::Relaxed),
+
             denied_growth_attempts: self.denied_growth_attempts.load(Ordering::Relaxed),
+
             allocation_failures: self.allocation_failures.load(Ordering::Relaxed),
+
+            adaptive_growths: self.adaptive_growths.load(Ordering::Relaxed),
+
+            last_growth_previous_limit_bytes: self
+                .last_growth_previous_limit_bytes
+                .load(Ordering::Acquire),
+
+            last_growth_new_limit_bytes: self.last_growth_new_limit_bytes.load(Ordering::Acquire),
+
+            last_growth_requested_bytes: self.last_growth_requested_bytes.load(Ordering::Acquire),
+
             last_denied_current_bytes: self.last_denied_current_bytes.load(Ordering::Acquire),
+
             last_denied_requested_bytes: self.last_denied_requested_bytes.load(Ordering::Acquire),
         }
-    }
-
-    pub fn set_configured_limit(&self, new_limit_bytes: u64) {
-        self.configured_limit_bytes
-            .store(new_limit_bytes, Ordering::Release);
     }
 }
 
@@ -143,6 +171,7 @@ pub fn calculate_next_memory_limit(current_limit_bytes: u64, requested_bytes: u6
 ///
 /// The configured limit is enforced against each linear memory separately.
 /// It is not a measurement or limit for the complete host-process footprint.
+
 pub struct MemoryLimiter {
     metrics: Arc<MemoryMetrics>,
 }
@@ -158,7 +187,7 @@ impl ResourceLimiter for MemoryLimiter {
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         let current_bytes = current as u64;
         let desired_bytes = desired as u64;
@@ -169,27 +198,70 @@ impl ResourceLimiter for MemoryLimiter {
             .largest_observed_linear_memory_bytes
             .fetch_max(current_bytes, Ordering::AcqRel);
 
-        let configured_limit = self.metrics.configured_limit_bytes.load(Ordering::Acquire);
-
-        if desired_bytes > configured_limit {
-            self.metrics
-                .denied_growth_attempts
-                .fetch_add(1, Ordering::Relaxed);
-
-            self.metrics
-                .last_denied_current_bytes
-                .store(current_bytes, Ordering::Release);
-
-            self.metrics
-                .last_denied_requested_bytes
-                .store(desired_bytes, Ordering::Release);
-
+        // Respect the maximum declared by the guest module.
+        // Host adaptation must never override the module's own maximum.
+        if maximum.is_some_and(|maximum| desired > maximum) {
+            self.record_denied_growth(current_bytes, desired_bytes);
             return Ok(false);
         }
 
+        let mut current_limit = self.metrics.configured_limit_bytes.load(Ordering::Acquire);
+
+        // PRE-GROWTH INTERVENTION:
+        // Increase the host-configured allowance before Wasmtime
+        // attempts the requested memory allocation.
+        while desired_bytes > current_limit {
+            let Some(new_limit) = calculate_next_memory_limit(current_limit, desired_bytes) else {
+                self.record_denied_growth(current_bytes, desired_bytes);
+                return Ok(false);
+            };
+
+            match self.metrics.configured_limit_bytes.compare_exchange(
+                current_limit,
+                new_limit,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.metrics
+                        .adaptive_growths
+                        .fetch_add(1, Ordering::Relaxed);
+
+                    self.metrics
+                        .last_growth_previous_limit_bytes
+                        .store(current_limit, Ordering::Release);
+
+                    self.metrics
+                        .last_growth_new_limit_bytes
+                        .store(new_limit, Ordering::Release);
+
+                    self.metrics
+                        .last_growth_requested_bytes
+                        .store(desired_bytes, Ordering::Release);
+
+                    eprintln!(
+                        "Adaptive memory growth approved: {} MiB -> {} MiB; requested={} MiB",
+                        current_limit / (1024 * 1024),
+                        new_limit / (1024 * 1024),
+                        desired_bytes / (1024 * 1024)
+                    );
+
+                    current_limit = new_limit;
+                }
+
+                Err(actual_limit) => {
+                    // Another update changed the configured limit.
+                    // Re-evaluate against the latest value.
+                    current_limit = actual_limit;
+                }
+            }
+        }
+
+        // The request is now within the configured allowance.
+        // Wasmtime will perform the actual allocation after this returns.
         self.metrics
             .largest_observed_linear_memory_bytes
-            .fetch_max(desired_bytes, Ordering::AcqRel);
+            .fetch_max(current_bytes, Ordering::AcqRel);
 
         self.metrics
             .peak_linear_memory_bytes
@@ -207,12 +279,33 @@ impl ResourceLimiter for MemoryLimiter {
         Ok(true)
     }
 
-    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
         self.metrics
             .allocation_failures
             .fetch_add(1, Ordering::Relaxed);
 
+        eprintln!(
+            "Actual Wasm memory allocation failed after growth approval: {}",
+            error
+        );
+
         Ok(())
+    }
+}
+
+impl MemoryLimiter {
+    fn record_denied_growth(&self, current_bytes: u64, requested_bytes: u64) {
+        self.metrics
+            .denied_growth_attempts
+            .fetch_add(1, Ordering::Relaxed);
+
+        self.metrics
+            .last_denied_current_bytes
+            .store(current_bytes, Ordering::Release);
+
+        self.metrics
+            .last_denied_requested_bytes
+            .store(requested_bytes, Ordering::Release);
     }
 }
 
@@ -571,17 +664,12 @@ impl InstanceSlot {
     }
 
     /// Non-blocking admission. Returns the job if the queue is full or closed.
-    pub fn enqueue(
-        &self,
-        job: RequestJob,
-    ) -> Result<(), mpsc::error::TrySendError<RequestJob>> {
+    pub fn enqueue(&self, job: RequestJob) -> Result<(), mpsc::error::TrySendError<RequestJob>> {
         self.request_tx.try_send(job)
     }
 
     /// The receiver is taken exactly once when the worker starts.
-    pub async fn take_request_receiver(
-        &self,
-    ) -> Option<mpsc::Receiver<RequestJob>> {
+    pub async fn take_request_receiver(&self) -> Option<mpsc::Receiver<RequestJob>> {
         self.request_rx.lock().await.take()
     }
 
@@ -681,8 +769,7 @@ impl InstancePool {
 
             let runtime = RuntimeInstance { store, proxy };
 
-            let (request_tx, request_rx) =
-                mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
+            let (request_tx, request_rx) = mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
 
             slots.push(Arc::new(InstanceSlot {
                 id: instance_id,
