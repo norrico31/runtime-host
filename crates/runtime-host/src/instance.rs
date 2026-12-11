@@ -75,6 +75,7 @@ pub struct MemoryMetricsSnapshot {
     pub last_growth_requested_bytes: u64,
     pub last_denied_current_bytes: u64,
     pub last_denied_requested_bytes: u64,
+    pub host_limit_exceeded_attempts: u64,
 }
 
 pub struct MemoryMetrics {
@@ -92,6 +93,7 @@ pub struct MemoryMetrics {
 
     last_denied_current_bytes: AtomicU64,
     last_denied_requested_bytes: AtomicU64,
+    host_limit_exceeded_attempts: AtomicU64,
 }
 
 impl MemoryMetrics {
@@ -111,6 +113,7 @@ impl MemoryMetrics {
 
             last_denied_current_bytes: AtomicU64::new(0),
             last_denied_requested_bytes: AtomicU64::new(0),
+            host_limit_exceeded_attempts: AtomicU64::new(0),
         }
     }
 
@@ -143,6 +146,10 @@ impl MemoryMetrics {
             last_denied_current_bytes: self.last_denied_current_bytes.load(Ordering::Acquire),
 
             last_denied_requested_bytes: self.last_denied_requested_bytes.load(Ordering::Acquire),
+
+            host_limit_exceeded_attempts: self
+                .host_limit_exceeded_attempts
+                .load(Ordering::Relaxed),
         }
     }
 }
@@ -213,6 +220,17 @@ impl ResourceLimiter for MemoryLimiter {
         while desired_bytes > current_limit {
             let Some(new_limit) = calculate_next_memory_limit(current_limit, desired_bytes) else {
                 self.record_denied_growth(current_bytes, desired_bytes);
+
+                self.metrics
+                    .host_limit_exceeded_attempts
+                    .fetch_add(1, Ordering::Relaxed);
+
+                eprintln!(
+                    "HOST MEMORY LIMIT EXCEEDED: requested={} MiB maximum={} MiB",
+                    desired_bytes / (1024 * 1024),
+                    MAX_ADAPTIVE_MEMORY_BYTES / (1024 * 1024)
+                );
+
                 return Ok(false);
             };
 

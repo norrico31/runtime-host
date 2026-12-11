@@ -196,6 +196,13 @@ impl Server {
                 );
 
                 while let Some(job) = receiver.recv().await {
+                    if !slot.is_healthy() {
+                        let _ = job.response_tx.send(Ok(service_unavailable(
+                                    "instance quarantined",
+                        )));
+                        continue;
+                    }
+
                     let response = server
                         .process_request(
                             Arc::clone(&slot),
@@ -487,6 +494,45 @@ impl Server {
                         "trace_id": &execution_trace_id,
                         "span_id": &execution_span_id
                     }),
+                );
+            }
+
+            let host_limit_exceeded_delta = memory_after
+                .host_limit_exceeded_attempts
+                .saturating_sub(memory_before.host_limit_exceeded_attempts);
+
+            if host_limit_exceeded_delta > 0 {
+                // Immediately stop admitting new requests to this instance.
+                execution_slot.mark_unhealthy();
+
+                execution_telemetry.record(
+                    "instance.quarantined",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "reason": "adaptive_memory_limit_exceeded",
+                        "instance_health": "unhealthy",
+                        "configured_limit_bytes": memory_after.configured_limit_bytes,
+                        "maximum_memory_bytes": instance::MAX_ADAPTIVE_MEMORY_BYTES,
+                        "last_denied_current_bytes": memory_after.last_denied_current_bytes,
+                        "last_denied_requested_bytes": memory_after.last_denied_requested_bytes,
+                        "host_limit_exceeded_attempts": host_limit_exceeded_delta,
+                        "instance_replaced": false,
+                        "store_replaced": false,
+                        "component_replaced": false,
+                        "trace_id": &execution_trace_id,
+                        "span_id": &execution_span_id,
+                        "parent_span_id": &execution_parent_span_id
+                    }),
+                );
+
+                eprintln!(
+                    "INSTANCE QUARANTINED: workload={} instance={} requested={} MiB maximum={} MiB",
+                    execution_component,
+                    execution_instance_id,
+                    memory_after.last_denied_requested_bytes / (1024 * 1024),
+                    instance::MAX_ADAPTIVE_MEMORY_BYTES / (1024 * 1024)
                 );
             }
 
