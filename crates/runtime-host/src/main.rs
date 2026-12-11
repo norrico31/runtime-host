@@ -908,7 +908,9 @@ async fn main() -> Result<()> {
     wasmtime_config.consume_fuel(true);
     wasmtime_config.epoch_interruption(true);
 
-    // Install custom Linux linear-memory allocator.
+    // Custom host memory does not support Wasmtime's mmap-based CoW image path.
+    wasmtime_config.memory_init_cow(false);
+
     wasmtime_config.with_host_memory(memory_creator);
 
     let engine = Engine::new(&wasmtime_config)?;
@@ -998,6 +1000,7 @@ async fn main() -> Result<()> {
                 instance_count,
                 memory_limit,
                 Arc::clone(&telemetry),
+                Arc::clone(&memory_registry),
             )
             .await?,
         );

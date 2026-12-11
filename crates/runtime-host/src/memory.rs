@@ -522,3 +522,62 @@ mod reclaim_tests {
         let _ = mem::size_of::<usize>();
     }
 }
+
+#[test]
+fn memory_record_page_reclamation() {
+    const SIZE: usize = 64 * 1024 * 1024;
+    const PAGE: usize = 4096;
+
+    let mapping = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+
+    assert_ne!(mapping, libc::MAP_FAILED);
+
+    let base = mapping.cast::<u8>();
+
+    for offset in (0..SIZE).step_by(PAGE) {
+        unsafe {
+            base.add(offset).write_volatile(0xA5);
+        }
+    }
+
+    let record = MemoryRecord::new(base, SIZE, SIZE, SIZE);
+
+    let before = read_process_memory_snapshot().unwrap();
+
+    record
+        .mark_reclaimable(0, SIZE)
+        .expect("failed to mark pages reclaimable");
+
+    let reclaimed = unsafe { record.reclaim_reclaimable_pages() }.expect("page reclamation failed");
+
+    let after = read_process_memory_snapshot().unwrap();
+
+    assert_eq!(reclaimed, SIZE);
+    assert_eq!(record.snapshot().reclaimed_bytes, SIZE);
+
+    for offset in (0..SIZE).step_by(PAGE) {
+        assert_eq!(unsafe { base.add(offset).read_volatile() }, 0);
+    }
+
+    println!("\n===== MEMORY RECORD RECLAIM =====");
+    println!("Reclaimed: {} MiB", reclaimed / 1024 / 1024);
+    println!("RSS before: {} KiB", before.rss_bytes / 1024);
+    println!("RSS after: {} KiB", after.rss_bytes / 1024);
+    println!("PSS before: {} KiB", before.pss_bytes / 1024);
+    println!("PSS after: {} KiB", after.pss_bytes / 1024);
+    println!("Page access verification: PASSED");
+    println!("=================================\n");
+
+    unsafe {
+        libc::munmap(mapping, SIZE);
+    }
+}

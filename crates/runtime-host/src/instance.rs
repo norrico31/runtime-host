@@ -6,6 +6,8 @@ use std::{
     },
 };
 
+use crate::memory::{MemoryRecord, MemoryRegistry};
+
 use http_body_util::BodyExt;
 use hyper::{Request, Response, Uri, body::Incoming, header::HeaderValue};
 use serde_json::json;
@@ -660,6 +662,7 @@ pub struct InstanceSlot {
     pub id: String,
     pub runtime: Arc<Mutex<RuntimeInstance>>,
     pub memory_metrics: Arc<MemoryMetrics>,
+    pub memory_records: Vec<Arc<MemoryRecord>>,
 
     healthy: AtomicBool,
 
@@ -712,6 +715,7 @@ impl InstancePool {
         instance_count: usize,
         memory_limit_bytes: u64,
         telemetry: Arc<Telemetry>,
+        memory_registry: Arc<MemoryRegistry>,
     ) -> wasmtime::Result<Self> {
         let _memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
             wasmtime::Error::msg(format!(
@@ -766,9 +770,28 @@ impl InstancePool {
             store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
             store.set_fuel(WASM_FUEL_BUDGET)?;
 
+            let records_before = memory_registry.records();
+
             let component_instance = pre.instance_pre().instantiate_async(&mut store).await?;
 
             let proxy = Proxy::new(&mut store, &component_instance)?;
+
+            let records_after = memory_registry.records();
+
+            let instance_memory_records: Vec<Arc<MemoryRecord>> = records_after
+                .into_iter()
+                .filter(|record| {
+                    !records_before
+                        .iter()
+                        .any(|previous| Arc::ptr_eq(previous, record))
+                })
+                .collect();
+
+            println!(
+                "[memory] instance={} registered_memories={}",
+                instance_id,
+                instance_memory_records.len()
+            );
 
             let memory = memory_metrics.snapshot();
 
@@ -798,6 +821,7 @@ impl InstancePool {
                 id: instance_id,
                 runtime: Arc::new(Mutex::new(runtime)),
                 memory_metrics,
+                memory_records: instance_memory_records,
                 healthy: AtomicBool::new(true),
                 request_tx,
                 request_rx: Mutex::new(Some(request_rx)),
