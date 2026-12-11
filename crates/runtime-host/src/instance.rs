@@ -652,6 +652,7 @@ impl WasiHttpView for HostState {
 /// One persistent Wasmtime execution environment.
 pub struct RuntimeInstance {
     pub store: Store<HostState>,
+    pub component_instance: wasmtime::component::Instance,
     pub proxy: Proxy,
 }
 
@@ -767,7 +768,12 @@ impl InstancePool {
             store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
             store.set_fuel(WASM_FUEL_BUDGET)?;
 
-            let proxy = pre.instantiate_async(&mut store).await?;
+            let component_instance = pre
+                .instance_pre()
+                .instantiate_async(&mut store)
+                .await?;
+
+            let proxy = Proxy::new(&mut store, &component_instance)?;
 
             let memory = memory_metrics.snapshot();
 
@@ -785,7 +791,11 @@ impl InstancePool {
                 }),
             );
 
-            let runtime = RuntimeInstance { store, proxy };
+            let runtime = RuntimeInstance {
+                store,
+                component_instance,
+                proxy,
+            };
 
             let (request_tx, request_rx) = mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
 

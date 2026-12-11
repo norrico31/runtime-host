@@ -5,6 +5,7 @@ mod gateway;
 mod instance;
 mod network;
 mod telemetry;
+mod memory;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -25,7 +26,10 @@ use std::{
 
 use telemetry::Telemetry;
 use tokio::net::TcpListener;
-use wasmtime::{Engine, Result, component::Linker};
+use wasmtime::{Config, Engine, Result, component::Linker};
+
+use memory::{MemoryRegistry, RuntimeMemoryCreator};
+
 use wasmtime_wasi_http::{
     WasiHttpView,
     io::TokioIo,
@@ -891,13 +895,29 @@ async fn main() -> Result<()> {
 
     println!("Internal service access token initialized.");
 
-    let mut wasmtime_config = wasmtime::Config::new();
+    // ------------------------------------------------------------
+    // WASMTIME ENGINE + HOST MEMORY MANAGEMENT
+    // ------------------------------------------------------------
+
+    let memory_registry = Arc::new(MemoryRegistry::new());
+
+    let memory_creator = Arc::new(
+        RuntimeMemoryCreator::new(Arc::clone(&memory_registry))
+    );
+
+    let mut wasmtime_config = Config::new();
 
     wasmtime_config.consume_fuel(true);
     wasmtime_config.epoch_interruption(true);
 
+    // Install custom Linux linear-memory allocator.
+    wasmtime_config.with_host_memory(memory_creator);
+
     let engine = Engine::new(&wasmtime_config)?;
 
+    println!("Wasmtime engine initialized successfully.");
+    println!("Custom host linear-memory allocator: enabled");
+    println!("Linux memory tracking registry: enabled");
     println!("Wasmtime engine initialized successfully.");
 
     // PHASE 1: HOST-MANAGED ARTIFACT BUILD
