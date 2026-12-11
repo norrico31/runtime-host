@@ -1,21 +1,15 @@
-
 use std::{
-    io,
-    ptr,
+    fs, io, ptr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
-use wasmtime::{
-    LinearMemory,
-    MemoryCreator,
-    MemoryType,
-    Result as WasmtimeResult,
-};
+use wasmtime::{LinearMemory, MemoryCreator, MemoryType, Result as WasmtimeResult};
 
 const WASM_PAGE_SIZE: usize = 64 * 1024;
+const LINUX_PAGE_SIZE: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct MemorySnapshot {
@@ -24,27 +18,41 @@ pub struct MemorySnapshot {
     pub reclaimed_bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageState {
+    Reserved,
+    Allocated,
+    Reclaimable,
+    Reclaimed,
+}
+
 pub struct MemoryRecord {
     base: AtomicUsize,
     current_bytes: AtomicUsize,
     capacity_bytes: usize,
     mapping_len: usize,
     reclaimed_bytes: AtomicUsize,
+    pages: Mutex<Vec<PageState>>,
 }
 
 impl MemoryRecord {
-    fn new(
-        base: *mut u8,
-        current_bytes: usize,
-        capacity_bytes: usize,
-        mapping_len: usize,
-    ) -> Self {
+    fn new(base: *mut u8, current_bytes: usize, capacity_bytes: usize, mapping_len: usize) -> Self {
+        let page_count = capacity_bytes / LINUX_PAGE_SIZE;
+        let committed_pages = current_bytes / LINUX_PAGE_SIZE;
+
+        let mut pages = vec![PageState::Reserved; page_count];
+
+        for page in pages.iter_mut().take(committed_pages) {
+            *page = PageState::Allocated;
+        }
+
         Self {
             base: AtomicUsize::new(base as usize),
             current_bytes: AtomicUsize::new(current_bytes),
             capacity_bytes,
             mapping_len,
             reclaimed_bytes: AtomicUsize::new(0),
+            pages: Mutex::new(pages),
         }
     }
 
@@ -54,6 +62,128 @@ impl MemoryRecord {
             capacity_bytes: self.capacity_bytes,
             reclaimed_bytes: self.reclaimed_bytes.load(Ordering::Acquire),
         }
+    }
+
+    fn validate_range(&self, offset: usize, length: usize) -> Result<(usize, usize), String> {
+        if length == 0 {
+            return Err("memory range must not be empty".into());
+        }
+
+        if offset % LINUX_PAGE_SIZE != 0 || length % LINUX_PAGE_SIZE != 0 {
+            return Err("offset and length must be 4 KiB aligned".into());
+        }
+
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| "memory range overflow".to_string())?;
+
+        let current = self.current_bytes.load(Ordering::Acquire);
+
+        if end > current {
+            return Err("memory range exceeds committed memory".into());
+        }
+
+        Ok((offset / LINUX_PAGE_SIZE, end / LINUX_PAGE_SIZE))
+    }
+
+    /// Marks a page range as guest-allocator-owned free memory.
+    ///
+    /// The caller must ensure the guest will not access this range
+    /// until it is marked allocated again.
+    pub fn mark_reclaimable(&self, offset: usize, length: usize) -> Result<(), String> {
+        let (start, end) = self.validate_range(offset, length)?;
+        let mut pages = self.pages.lock().unwrap();
+
+        for page in start..end {
+            if pages[page] != PageState::Allocated {
+                return Err(format!("page {} is not currently allocated", page));
+            }
+        }
+
+        for page in start..end {
+            pages[page] = PageState::Reclaimable;
+        }
+
+        Ok(())
+    }
+
+    /// Marks a page range as allocated again.
+    ///
+    /// Pages previously reclaimed with MADV_DONTNEED contain zeros.
+    pub fn mark_allocated(&self, offset: usize, length: usize) -> Result<(), String> {
+        let (start, end) = self.validate_range(offset, length)?;
+        let mut pages = self.pages.lock().unwrap();
+
+        for page in start..end {
+            if pages[page] == PageState::Reserved {
+                return Err(format!("page {} has not been committed", page));
+            }
+        }
+
+        for page in start..end {
+            pages[page] = PageState::Allocated;
+        }
+
+        Ok(())
+    }
+
+    /// Discards only pages explicitly marked reclaimable.
+    ///
+    /// SAFETY:
+    /// The caller must guarantee that:
+    /// - The guest is not executing.
+    /// - No host or guest code is accessing these pages.
+    /// - The guest allocator has confirmed that the pages are free.
+    /// - The range will not be accessed until it is allocated again.
+    pub unsafe fn reclaim_reclaimable_pages(&self) -> Result<usize, String> {
+        let base = self.base.load(Ordering::Acquire);
+
+        if base == 0 {
+            return Err("memory mapping has been released".into());
+        }
+
+        let mut pages = self.pages.lock().unwrap();
+        let mut reclaimed_this_call = 0usize;
+        let mut index = 0usize;
+
+        while index < pages.len() {
+            if pages[index] != PageState::Reclaimable {
+                index += 1;
+                continue;
+            }
+
+            let start = index;
+
+            while index < pages.len() && pages[index] == PageState::Reclaimable {
+                index += 1;
+            }
+
+            let end = index;
+            let offset = start * LINUX_PAGE_SIZE;
+            let length = (end - start) * LINUX_PAGE_SIZE;
+
+            let address = unsafe { (base as *mut u8).add(offset) };
+
+            let result = unsafe { libc::madvise(address.cast(), length, libc::MADV_DONTNEED) };
+
+            if result != 0 {
+                return Err(format!(
+                    "madvise(MADV_DONTNEED) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            for page in start..end {
+                pages[page] = PageState::Reclaimed;
+            }
+
+            reclaimed_this_call += length;
+        }
+
+        self.reclaimed_bytes
+            .fetch_add(reclaimed_this_call, Ordering::AcqRel);
+
+        Ok(reclaimed_this_call)
     }
 }
 
@@ -92,10 +222,7 @@ impl MemoryRegistry {
     pub fn records(&self) -> Vec<Arc<MemoryRecord>> {
         let mut memories = self.memories.lock().unwrap();
 
-        let records = memories
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let records = memories.iter().filter_map(Weak::upgrade).collect();
 
         memories.retain(|entry| entry.strong_count() > 0);
 
@@ -116,8 +243,6 @@ impl RuntimeMemoryCreator {
 unsafe impl Send for RuntimeMemoryCreator {}
 unsafe impl Sync for RuntimeMemoryCreator {}
 
-// IMPORTANT: This is one trait implementation.
-// Do not nest another `unsafe impl` inside it.
 unsafe impl MemoryCreator for RuntimeMemoryCreator {
     fn new_memory(
         &self,
@@ -127,14 +252,17 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
         reserved_size_in_bytes: Option<usize>,
         guard_size_in_bytes: usize,
     ) -> Result<Box<dyn LinearMemory>, String> {
-        let capacity = reserved_size_in_bytes
-            .or(maximum)
-            .unwrap_or(minimum);
+        let capacity = reserved_size_in_bytes.or(maximum).unwrap_or(minimum);
 
         if capacity < minimum {
-            return Err(
-                "memory reservation is smaller than minimum".to_string()
-            );
+            return Err("memory reservation is smaller than minimum".into());
+        }
+
+        if capacity % LINUX_PAGE_SIZE != 0
+            || minimum % LINUX_PAGE_SIZE != 0
+            || guard_size_in_bytes % LINUX_PAGE_SIZE != 0
+        {
+            return Err("memory sizes must be 4 KiB aligned".into());
         }
 
         let mapping_len = capacity
@@ -142,7 +270,7 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
             .ok_or_else(|| "memory mapping size overflow".to_string())?;
 
         if mapping_len == 0 {
-            return Err("memory mapping size must be non-zero".to_string());
+            return Err("memory mapping size must be non-zero".into());
         }
 
         let mapping = unsafe {
@@ -150,9 +278,7 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
                 ptr::null_mut(),
                 mapping_len,
                 libc::PROT_NONE,
-                libc::MAP_PRIVATE
-                    | libc::MAP_ANONYMOUS
-                    | libc::MAP_NORESERVE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
                 0,
             )
@@ -165,13 +291,8 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
         let base = mapping.cast::<u8>();
 
         if minimum > 0 {
-            let result = unsafe {
-                libc::mprotect(
-                    base.cast(),
-                    minimum,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
+            let result =
+                unsafe { libc::mprotect(base.cast(), minimum, libc::PROT_READ | libc::PROT_WRITE) };
 
             if result != 0 {
                 let error = io::Error::last_os_error();
@@ -184,13 +305,7 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
             }
         }
 
-        // Anonymous mmap starts zero-filled.
-        let record = Arc::new(MemoryRecord::new(
-            base,
-            minimum,
-            capacity,
-            mapping_len,
-        ));
+        let record = Arc::new(MemoryRecord::new(base, minimum, capacity, mapping_len));
 
         self.registry.register(&record);
 
@@ -224,9 +339,7 @@ unsafe impl LinearMemory for LinuxLinearMemory {
         }
 
         if new_size > self.record.capacity_bytes {
-            return Err(wasmtime::Error::msg(
-                "linear memory reservation exceeded",
-            ));
+            return Err(wasmtime::Error::msg("linear memory reservation exceeded"));
         }
 
         if new_size == current {
@@ -235,39 +348,39 @@ unsafe impl LinearMemory for LinuxLinearMemory {
 
         if new_size % WASM_PAGE_SIZE != 0 {
             return Err(wasmtime::Error::msg(
-                "new memory size must be 64KiB aligned",
+                "new memory size must be 64 KiB aligned",
             ));
         }
 
         let base = self.record.base.load(Ordering::Acquire);
 
         if base == 0 {
-            return Err(wasmtime::Error::msg(
-                "linear memory has been released",
-            ));
+            return Err(wasmtime::Error::msg("linear memory has been released"));
         }
 
-        let address = unsafe {
-            (base as *mut u8).add(current)
-        };
+        let address = unsafe { (base as *mut u8).add(current) };
 
         let length = new_size - current;
 
-        let result = unsafe {
-            libc::mprotect(
-                address.cast(),
-                length,
-                libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
+        let result =
+            unsafe { libc::mprotect(address.cast(), length, libc::PROT_READ | libc::PROT_WRITE) };
 
         if result != 0 {
             return Err(io::Error::last_os_error().into());
         }
 
-        self.record
-            .current_bytes
-            .store(new_size, Ordering::Release);
+        let first_page = current / LINUX_PAGE_SIZE;
+        let last_page = new_size / LINUX_PAGE_SIZE;
+
+        {
+            let mut pages = self.record.pages.lock().unwrap();
+
+            for page in first_page..last_page {
+                pages[page] = PageState::Allocated;
+            }
+        }
+
+        self.record.current_bytes.store(new_size, Ordering::Release);
 
         Ok(())
     }
@@ -283,12 +396,129 @@ impl Drop for LinuxLinearMemory {
 
         if base != 0 {
             unsafe {
-                libc::munmap(
-                    base as *mut libc::c_void,
-                    self.record.mapping_len,
-                );
+                libc::munmap(base as *mut libc::c_void, self.record.mapping_len);
             }
         }
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProcessMemorySnapshot {
+    pub rss_bytes: usize,
+    pub pss_bytes: usize,
+    pub private_clean_bytes: usize,
+    pub private_dirty_bytes: usize,
+    pub shared_clean_bytes: usize,
+    pub shared_dirty_bytes: usize,
+}
+
+pub fn read_process_memory_snapshot() -> io::Result<ProcessMemorySnapshot> {
+    let contents = fs::read_to_string("/proc/self/smaps_rollup")?;
+    let mut snapshot = ProcessMemorySnapshot::default();
+
+    for line in contents.lines() {
+        let mut parts = line.split_whitespace();
+
+        let Some(key) = parts.next() else {
+            continue;
+        };
+
+        let Some(value) = parts.next() else {
+            continue;
+        };
+
+        let Ok(kib) = value.parse::<usize>() else {
+            continue;
+        };
+
+        let bytes = kib * 1024;
+
+        match key {
+            "Rss:" => snapshot.rss_bytes = bytes,
+            "Pss:" => snapshot.pss_bytes = bytes,
+            "Private_Clean:" => snapshot.private_clean_bytes = bytes,
+            "Private_Dirty:" => snapshot.private_dirty_bytes = bytes,
+            "Shared_Clean:" => snapshot.shared_clean_bytes = bytes,
+            "Shared_Dirty:" => snapshot.shared_dirty_bytes = bytes,
+            _ => {}
+        }
+    }
+
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+    use std::mem;
+
+    #[test]
+    fn linux_madvise_reclaim_probe() {
+        const ARENA_SIZE: usize = 64 * 1024 * 1024;
+        const PAGE_SIZE: usize = 4096;
+
+        let mapping = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                ARENA_SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+
+        assert_ne!(mapping, libc::MAP_FAILED);
+
+        let base = mapping.cast::<u8>();
+
+        // Populate every 4 KiB page.
+        for offset in (0..ARENA_SIZE).step_by(PAGE_SIZE) {
+            unsafe {
+                base.add(offset).write_volatile(0xA5);
+            }
+        }
+
+        let before =
+            read_process_memory_snapshot().expect("failed to read smaps_rollup before reclaim");
+
+        // Discard the populated anonymous pages.
+        let result = unsafe { libc::madvise(mapping, ARENA_SIZE, libc::MADV_DONTNEED) };
+
+        assert_eq!(result, 0, "madvise failed: {}", io::Error::last_os_error());
+
+        let after =
+            read_process_memory_snapshot().expect("failed to read smaps_rollup after reclaim");
+
+        // Anonymous private pages must read back as zero.
+        let mut zero_pages = 0usize;
+
+        for offset in (0..ARENA_SIZE).step_by(PAGE_SIZE) {
+            let value = unsafe { base.add(offset).read_volatile() };
+
+            assert_eq!(value, 0, "page at offset {} was not zero-filled", offset);
+
+            zero_pages += 1;
+        }
+
+        println!("\n===== LINUX MEMORY RECLAIM TEST =====");
+        println!("Arena size:       {} MiB", ARENA_SIZE / 1024 / 1024);
+        println!("Pages:            {}", zero_pages);
+        println!("RSS before:       {} KiB", before.rss_bytes / 1024);
+        println!("RSS after:        {} KiB", after.rss_bytes / 1024);
+        println!(
+            "RSS difference:   {} KiB",
+            before.rss_bytes.saturating_sub(after.rss_bytes) / 1024
+        );
+        println!("PSS before:       {} KiB", before.pss_bytes / 1024);
+        println!("PSS after:        {} KiB", after.pss_bytes / 1024);
+        println!("Zero verification: PASSED");
+        println!("====================================\n");
+
+        unsafe {
+            libc::munmap(mapping, ARENA_SIZE);
+        }
+
+        let _ = mem::size_of::<usize>();
+    }
+}

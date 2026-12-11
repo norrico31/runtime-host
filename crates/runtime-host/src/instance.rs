@@ -147,9 +147,7 @@ impl MemoryMetrics {
 
             last_denied_requested_bytes: self.last_denied_requested_bytes.load(Ordering::Acquire),
 
-            host_limit_exceeded_attempts: self
-                .host_limit_exceeded_attempts
-                .load(Ordering::Relaxed),
+            host_limit_exceeded_attempts: self.host_limit_exceeded_attempts.load(Ordering::Relaxed),
         }
     }
 }
@@ -768,10 +766,7 @@ impl InstancePool {
             store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
             store.set_fuel(WASM_FUEL_BUDGET)?;
 
-            let component_instance = pre
-                .instance_pre()
-                .instantiate_async(&mut store)
-                .await?;
+            let component_instance = pre.instance_pre().instantiate_async(&mut store).await?;
 
             let proxy = Proxy::new(&mut store, &component_instance)?;
 

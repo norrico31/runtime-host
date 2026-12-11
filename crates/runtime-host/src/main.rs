@@ -3,9 +3,9 @@ mod config;
 mod diagnosis;
 mod gateway;
 mod instance;
+mod memory;
 mod network;
 mod telemetry;
-mod memory;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -201,9 +201,9 @@ impl Server {
 
                 while let Some(job) = receiver.recv().await {
                     if !slot.is_healthy() {
-                        let _ = job.response_tx.send(Ok(service_unavailable(
-                                    "instance quarantined",
-                        )));
+                        let _ = job
+                            .response_tx
+                            .send(Ok(service_unavailable("instance quarantined")));
                         continue;
                     }
 
@@ -901,9 +901,7 @@ async fn main() -> Result<()> {
 
     let memory_registry = Arc::new(MemoryRegistry::new());
 
-    let memory_creator = Arc::new(
-        RuntimeMemoryCreator::new(Arc::clone(&memory_registry))
-    );
+    let memory_creator = Arc::new(RuntimeMemoryCreator::new(Arc::clone(&memory_registry)));
 
     let mut wasmtime_config = Config::new();
 
