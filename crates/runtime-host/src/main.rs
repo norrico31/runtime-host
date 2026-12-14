@@ -224,6 +224,51 @@ impl Server {
                         .await
                         .map_err(|error| error.to_string());
 
+                    // The guest request has finished. Reclaim pages explicitly
+                    // marked reclaimable by the guest before processing the next job.
+                    match slot.reclaim_reclaimable_memory().await {
+                        Ok(reclaimed_bytes) if reclaimed_bytes > 0 => {
+                            server.telemetry.record(
+                                "resource.memory.pages_reclaimed",
+                                &server.component,
+                                Some(&slot.id),
+                                None,
+                                json!({
+                                    "reclaimed_bytes": reclaimed_bytes,
+                                    "reclaimed_mib": reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                    "mechanism": "MADV_DONTNEED",
+                                    "instance_replaced": false
+                                }),
+                            );
+
+                            println!(
+                                "Memory reclamation: instance={} reclaimed={} bytes ({:.2} MiB)",
+                                slot.id,
+                                reclaimed_bytes,
+                                reclaimed_bytes as f64 / (1024.0 * 1024.0)
+                            );
+                        }
+
+                        Ok(_) => {}
+
+                        Err(error) => {
+                            server.telemetry.record(
+                                "resource.memory.reclaim_failed",
+                                &server.component,
+                                Some(&slot.id),
+                                None,
+                                json!({
+                                    "error": error
+                                }),
+                            );
+
+                            eprintln!(
+                                "Memory reclamation failed: instance={} error={}",
+                                slot.id, error
+                            );
+                        }
+                    }
+
                     let _ = job.response_tx.send(response);
                 }
 
@@ -922,10 +967,10 @@ async fn main() -> Result<()> {
 
     let engine = Engine::new(&wasmtime_config)?;
 
-    println!("Wasmtime engine initialized successfully.");
-    println!("Custom host linear-memory allocator: enabled");
-    println!("Linux memory tracking registry: enabled");
-    println!("Wasmtime engine initialized successfully.");
+    //println!("Wasmtime engine initialized successfully.");
+    //println!("Custom host linear-memory allocator: enabled");
+    //println!("Linux memory tracking registry: enabled");
+    //println!("Wasmtime engine initialized successfully.");
 
     // PHASE 1: HOST-MANAGED ARTIFACT BUILD
 
