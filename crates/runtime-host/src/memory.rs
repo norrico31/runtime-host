@@ -185,6 +185,45 @@ impl MemoryRecord {
 
         Ok(reclaimed_this_call)
     }
+
+    pub fn resident_bytes(&self) -> io::Result<usize> {
+        let base = self.base.load(Ordering::Acquire);
+        let current = self.current_bytes.load(Ordering::Acquire);
+
+        if base == 0 || current == 0 {
+            return Ok(0);
+        }
+
+        if current % LINUX_PAGE_SIZE != 0 {
+            return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "linear memory size is not Linux-page aligned",
+            ));
+        }
+
+        let page_count = current / LINUX_PAGE_SIZE;
+        let mut residency = vec![0u8; page_count];
+
+        let result = unsafe {
+            libc::mincore(
+                base as *mut libc::c_void,
+                current,
+                residency.as_mut_ptr() as *mut libc::c_uchar,
+            )
+        };
+
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let resident_pages = residency
+            .iter()
+            .filter(|page| (**page & 1) != 0)
+            .count();
+
+        Ok(resident_pages * LINUX_PAGE_SIZE)
+    }
+
 }
 
 pub struct MemoryRegistry {
@@ -581,3 +620,66 @@ fn memory_record_page_reclamation() {
         libc::munmap(mapping, SIZE);
     }
 }
+
+
+#[test]
+fn memory_record_madvise_reduces_resident_pages() {
+    use std::ptr;
+
+    const SIZE: usize = 64 * 1024 * 1024;
+
+    let mapping = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+
+    assert_ne!(mapping, libc::MAP_FAILED);
+
+    let base = mapping.cast::<u8>();
+
+    for offset in (0..SIZE).step_by(LINUX_PAGE_SIZE) {
+        unsafe {
+            base.add(offset).write_volatile(0xA5);
+        }
+    }
+
+    let record = MemoryRecord::new(base, SIZE, SIZE, SIZE);
+
+    let before = record.resident_bytes().unwrap();
+
+    assert!(
+        before >= SIZE * 9 / 10,
+        "expected most pages resident before reclaim: {before} bytes"
+    );
+
+    record.mark_reclaimable(0, SIZE).unwrap();
+
+    let reclaimed = unsafe {
+        record.reclaim_reclaimable_pages().unwrap()
+    };
+
+    assert_eq!(reclaimed, SIZE);
+
+    let after = record.resident_bytes().unwrap();
+
+    assert!(
+        after < before,
+        "resident memory did not decrease: before={before}, after={after}"
+    );
+
+    assert!(
+        after <= SIZE / 10,
+        "too many pages remain resident after reclaim: {after} bytes"
+    );
+
+    unsafe {
+        libc::munmap(mapping, SIZE);
+    }
+}
+
