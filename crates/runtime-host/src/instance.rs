@@ -608,7 +608,7 @@ pub struct HostState {
     limits: MemoryLimiter,
     hooks: RuntimeHttpHooks,
     request_context: Arc<StdMutex<Option<RequestCausalContext>>>,
-    memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
+    pub(crate) memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
 }
 
 impl HostState {
@@ -631,7 +631,7 @@ impl HostState {
     }
 }
 
-fn mark_instance_memory_reclaimable(
+pub(crate) fn mark_instance_memory_reclaimable(
     records: &[Arc<MemoryRecord>],
     offset: u64,
     length: u64,

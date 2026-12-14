@@ -12,7 +12,14 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Response, StatusCode, body::Incoming, server::conn::http1};
 use serde_json::json;
 
-use instance::{InstancePool, QueuedResponse, RequestCausalContext, RequestJob};
+use instance::{
+    mark_instance_memory_reclaimable,
+    HostState,
+    InstancePool,
+    QueuedResponse,
+    RequestCausalContext,
+    RequestJob,
+};
 
 use std::{
     io::Read,
@@ -950,6 +957,24 @@ async fn main() -> Result<()> {
                 workload.workload_name, err
             ))
         })?;
+
+        linker
+            .instance("component:sample-wasi-http-rust/memory-reclaimer")?
+            .func_wrap(
+                "mark-reclaimable",
+                |store: wasmtime::StoreContextMut<'_, HostState>,
+                (offset, length): (u64, u64)|
+                -> wasmtime::Result<(Result<(), String>,)> {
+                    let result = match store.data().memory_records.lock() {
+                        Ok(records) => {
+                            mark_instance_memory_reclaimable(&records, offset, length)
+                        }
+                        Err(_) => Err("memory records mutex poisoned".to_string()),
+                    };
+
+                    Ok((result,))
+                },
+            )?;
 
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(|err| {
             wasmtime::Error::msg(format!(
