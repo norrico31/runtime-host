@@ -608,6 +608,7 @@ pub struct HostState {
     limits: MemoryLimiter,
     hooks: RuntimeHttpHooks,
     request_context: Arc<StdMutex<Option<RequestCausalContext>>>,
+    memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
 }
 
 impl HostState {
@@ -628,6 +629,27 @@ impl HostState {
     fn configure_network(&mut self, registry: Arc<ServiceRegistry>, internal_token: Arc<String>) {
         self.hooks.configure_network(registry, internal_token);
     }
+}
+
+fn mark_instance_memory_reclaimable(
+    records: &[Arc<MemoryRecord>],
+    offset: u64,
+    length: u64,
+) -> Result<(), String> {
+    let offset = usize::try_from(offset)
+        .map_err(|_| "offset exceeds host address space")?;
+
+    let length = usize::try_from(length)
+        .map_err(|_| "length exceeds host address space")?;
+
+    if records.len() != 1 {
+        return Err(format!(
+            "expected exactly one guest memory, found {}",
+            records.len()
+        ));
+    }
+
+    records[0].mark_reclaimable(offset, length)
 }
 
 impl WasiView for HostState {
@@ -700,6 +722,31 @@ impl InstanceSlot {
     pub fn remaining_queue_capacity(&self) -> usize {
         self.request_tx.capacity()
     }
+
+    /// Reclaim guest-allocator-confirmed free pages without replacing
+    /// the persistent Wasmtime instance.
+    ///
+    /// The runtime mutex ensures that the request worker cannot execute
+    /// the guest while physical pages are being reclaimed.
+    pub async fn reclaim_reclaimable_memory(&self) -> Result<usize, String> {
+        // Wait until any currently executing request has completed.
+        // Queued requests remain in the bounded channel.
+        let _runtime_guard = self.runtime.lock().await;
+
+        let mut total_reclaimed = 0usize;
+
+        for record in &self.memory_records {
+            let reclaimed = unsafe {
+                record.reclaim_reclaimable_pages()?
+            };
+
+            total_reclaimed = total_reclaimed
+                .checked_add(reclaimed)
+                .ok_or_else(|| "reclaimed memory counter overflow".to_string())?;
+        }
+
+        Ok(total_reclaimed)
+    }
 }
 
 /// A workload owns a pool of persistent instances.
@@ -719,8 +766,8 @@ impl InstancePool {
     ) -> wasmtime::Result<Self> {
         let _memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
             wasmtime::Error::msg(format!(
-                "Memory limit for workload '{}' exceeds this platform's addressable size",
-                workload_name
+                    "Memory limit for workload '{}' exceeds this platform's addressable size",
+                    workload_name
             ))
         })?;
 
@@ -746,6 +793,10 @@ impl InstancePool {
 
             let request_context = Arc::new(StdMutex::new(None));
 
+            // Shared memory-record collection for this specific instance.
+            let instance_memory_records =
+                Arc::new(StdMutex::new(Vec::<Arc<MemoryRecord>>::new()));
+
             let hooks = RuntimeHttpHooks::new(
                 workload_name.to_string(),
                 instance_id.clone(),
@@ -753,6 +804,7 @@ impl InstancePool {
                 Arc::clone(&request_context),
             );
 
+            // Create exactly one Store for this persistent instance.
             let mut store = Store::new(
                 pre.engine(),
                 HostState {
@@ -762,6 +814,7 @@ impl InstancePool {
                     limits,
                     hooks,
                     request_context,
+                    memory_records: Arc::clone(&instance_memory_records),
                 },
             );
 
@@ -770,27 +823,44 @@ impl InstancePool {
             store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
             store.set_fuel(WASM_FUEL_BUDGET)?;
 
+            // Identify memory records created by this component instantiation.
             let records_before = memory_registry.records();
 
-            let component_instance = pre.instance_pre().instantiate_async(&mut store).await?;
+            let component_instance =
+                pre.instance_pre().instantiate_async(&mut store).await?;
 
             let proxy = Proxy::new(&mut store, &component_instance)?;
 
             let records_after = memory_registry.records();
 
-            let instance_memory_records: Vec<Arc<MemoryRecord>> = records_after
+            let new_records: Vec<Arc<MemoryRecord>> = records_after
                 .into_iter()
                 .filter(|record| {
                     !records_before
                         .iter()
                         .any(|previous| Arc::ptr_eq(previous, record))
                 })
-                .collect();
+            .collect();
+
+            // Publish the records through the shared HostState collection.
+            {
+                let mut records = instance_memory_records
+                    .lock()
+                    .expect("memory records mutex poisoned");
+
+                *records = new_records;
+            }
+
+            // Keep a separate snapshot in InstanceSlot for host-side reclamation.
+            let slot_memory_records = instance_memory_records
+                .lock()
+                .expect("memory records mutex poisoned")
+                .clone();
 
             println!(
                 "[memory] instance={} registered_memories={}",
                 instance_id,
-                instance_memory_records.len()
+                slot_memory_records.len()
             );
 
             let memory = memory_metrics.snapshot();
@@ -815,13 +885,14 @@ impl InstancePool {
                 proxy,
             };
 
-            let (request_tx, request_rx) = mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
+            let (request_tx, request_rx) =
+                mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
 
             slots.push(Arc::new(InstanceSlot {
                 id: instance_id,
                 runtime: Arc::new(Mutex::new(runtime)),
                 memory_metrics,
-                memory_records: instance_memory_records,
+                memory_records: slot_memory_records,
                 healthy: AtomicBool::new(true),
                 request_tx,
                 request_rx: Mutex::new(Some(request_rx)),
