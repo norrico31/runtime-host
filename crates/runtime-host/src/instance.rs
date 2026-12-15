@@ -636,11 +636,9 @@ pub(crate) fn mark_instance_memory_reclaimable(
     offset: u64,
     length: u64,
 ) -> Result<(), String> {
-    let offset = usize::try_from(offset)
-        .map_err(|_| "offset exceeds host address space")?;
+    let offset = usize::try_from(offset).map_err(|_| "offset exceeds host address space")?;
 
-    let length = usize::try_from(length)
-        .map_err(|_| "length exceeds host address space")?;
+    let length = usize::try_from(length).map_err(|_| "length exceeds host address space")?;
 
     if records.len() != 1 {
         return Err(format!(
@@ -723,29 +721,49 @@ impl InstanceSlot {
         self.request_tx.capacity()
     }
 
-    /// Reclaim guest-allocator-confirmed free pages without replacing
-    /// the persistent Wasmtime instance.
+    /// Reclaim guest-declared free pages and measure actual mapping residency.
     ///
-    /// The runtime mutex ensures that the request worker cannot execute
-    /// the guest while physical pages are being reclaimed.
-    pub async fn reclaim_reclaimable_memory(&self) -> Result<usize, String> {
-        // Wait until any currently executing request has completed.
+    /// Returns:
+    /// (reclaimed_bytes, resident_bytes_before, resident_bytes_after)
+    pub async fn reclaim_reclaimable_memory(&self) -> Result<(usize, usize, usize), String> {
+        // Wait until the currently executing request has completed.
         // Queued requests remain in the bounded channel.
         let _runtime_guard = self.runtime.lock().await;
 
         let mut total_reclaimed = 0usize;
+        let mut resident_before = 0usize;
 
         for record in &self.memory_records {
-            let reclaimed = unsafe {
-                record.reclaim_reclaimable_pages()?
-            };
+            let resident = record
+                .resident_bytes()
+                .map_err(|error| format!("resident memory measurement failed: {error}"))?;
+
+            resident_before = resident_before
+                .checked_add(resident)
+                .ok_or_else(|| "resident memory counter overflow".to_string())?;
+        }
+
+        for record in &self.memory_records {
+            let reclaimed = unsafe { record.reclaim_reclaimable_pages()? };
 
             total_reclaimed = total_reclaimed
                 .checked_add(reclaimed)
                 .ok_or_else(|| "reclaimed memory counter overflow".to_string())?;
         }
 
-        Ok(total_reclaimed)
+        let mut resident_after = 0usize;
+
+        for record in &self.memory_records {
+            let resident = record
+                .resident_bytes()
+                .map_err(|error| format!("resident memory measurement failed: {error}"))?;
+
+            resident_after = resident_after
+                .checked_add(resident)
+                .ok_or_else(|| "resident memory counter overflow".to_string())?;
+        }
+
+        Ok((total_reclaimed, resident_before, resident_after))
     }
 }
 
@@ -766,8 +784,8 @@ impl InstancePool {
     ) -> wasmtime::Result<Self> {
         let _memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
             wasmtime::Error::msg(format!(
-                    "Memory limit for workload '{}' exceeds this platform's addressable size",
-                    workload_name
+                "Memory limit for workload '{}' exceeds this platform's addressable size",
+                workload_name
             ))
         })?;
 
@@ -794,8 +812,7 @@ impl InstancePool {
             let request_context = Arc::new(StdMutex::new(None));
 
             // Shared memory-record collection for this specific instance.
-            let instance_memory_records =
-                Arc::new(StdMutex::new(Vec::<Arc<MemoryRecord>>::new()));
+            let instance_memory_records = Arc::new(StdMutex::new(Vec::<Arc<MemoryRecord>>::new()));
 
             let hooks = RuntimeHttpHooks::new(
                 workload_name.to_string(),
@@ -826,8 +843,7 @@ impl InstancePool {
             // Identify memory records created by this component instantiation.
             let records_before = memory_registry.records();
 
-            let component_instance =
-                pre.instance_pre().instantiate_async(&mut store).await?;
+            let component_instance = pre.instance_pre().instantiate_async(&mut store).await?;
 
             let proxy = Proxy::new(&mut store, &component_instance)?;
 
@@ -840,7 +856,7 @@ impl InstancePool {
                         .iter()
                         .any(|previous| Arc::ptr_eq(previous, record))
                 })
-            .collect();
+                .collect();
 
             // Publish the records through the shared HostState collection.
             {
@@ -885,8 +901,7 @@ impl InstancePool {
                 proxy,
             };
 
-            let (request_tx, request_rx) =
-                mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
+            let (request_tx, request_rx) = mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
 
             slots.push(Arc::new(InstanceSlot {
                 id: instance_id,

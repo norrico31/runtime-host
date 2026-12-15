@@ -196,8 +196,8 @@ impl MemoryRecord {
 
         if current % LINUX_PAGE_SIZE != 0 {
             return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "linear memory size is not Linux-page aligned",
+                io::ErrorKind::InvalidData,
+                "linear memory size is not Linux-page aligned",
             ));
         }
 
@@ -216,14 +216,10 @@ impl MemoryRecord {
             return Err(io::Error::last_os_error());
         }
 
-        let resident_pages = residency
-            .iter()
-            .filter(|page| (**page & 1) != 0)
-            .count();
+        let resident_pages = residency.iter().filter(|page| (**page & 1) != 0).count();
 
         Ok(resident_pages * LINUX_PAGE_SIZE)
     }
-
 }
 
 pub struct MemoryRegistry {
@@ -621,7 +617,6 @@ fn memory_record_page_reclamation() {
     }
 }
 
-
 #[test]
 fn memory_record_madvise_reduces_resident_pages() {
     use std::ptr;
@@ -660,9 +655,7 @@ fn memory_record_madvise_reduces_resident_pages() {
 
     record.mark_reclaimable(0, SIZE).unwrap();
 
-    let reclaimed = unsafe {
-        record.reclaim_reclaimable_pages().unwrap()
-    };
+    let reclaimed = unsafe { record.reclaim_reclaimable_pages().unwrap() };
 
     assert_eq!(reclaimed, SIZE);
 
@@ -682,4 +675,3 @@ fn memory_record_madvise_reduces_resident_pages() {
         libc::munmap(mapping, SIZE);
     }
 }
-

@@ -13,12 +13,8 @@ use hyper::{Response, StatusCode, body::Incoming, server::conn::http1};
 use serde_json::json;
 
 use instance::{
+    HostState, InstancePool, QueuedResponse, RequestCausalContext, RequestJob,
     mark_instance_memory_reclaimable,
-    HostState,
-    InstancePool,
-    QueuedResponse,
-    RequestCausalContext,
-    RequestJob,
 };
 
 use std::{
@@ -226,8 +222,13 @@ impl Server {
 
                     // The guest request has finished. Reclaim pages explicitly
                     // marked reclaimable by the guest before processing the next job.
+
                     match slot.reclaim_reclaimable_memory().await {
-                        Ok(reclaimed_bytes) if reclaimed_bytes > 0 => {
+                        Ok((reclaimed_bytes, resident_before, resident_after))
+                            if reclaimed_bytes > 0 =>
+                        {
+                            let resident_reduction = resident_before.saturating_sub(resident_after);
+
                             server.telemetry.record(
                                 "resource.memory.pages_reclaimed",
                                 &server.component,
@@ -235,17 +236,25 @@ impl Server {
                                 None,
                                 json!({
                                     "reclaimed_bytes": reclaimed_bytes,
-                                    "reclaimed_mib": reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                    "mechanism": "MADV_DONTNEED",
-                                    "instance_replaced": false
+                                    "reclaimed_mib":
+                                        reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                        "resident_bytes_before": resident_before,
+                                        "resident_bytes_after": resident_after,
+                                        "resident_reduction_bytes": resident_reduction,
+                                        "resident_reduction_mib":
+                                            resident_reduction as f64 / (1024.0 * 1024.0),
+                                            "mechanism": "MADV_DONTNEED",
+                                            "measurement": "mincore",
+                                            "instance_replaced": false
                                 }),
                             );
 
                             println!(
-                                "Memory reclamation: instance={} reclaimed={} bytes ({:.2} MiB)",
+                                "Memory reclamation: instance={} reclaimed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
                                 slot.id,
-                                reclaimed_bytes,
-                                reclaimed_bytes as f64 / (1024.0 * 1024.0)
+                                reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                resident_before as f64 / (1024.0 * 1024.0),
+                                resident_after as f64 / (1024.0 * 1024.0),
                             );
                         }
 
@@ -1008,12 +1017,10 @@ async fn main() -> Result<()> {
             .func_wrap(
                 "mark-reclaimable",
                 |store: wasmtime::StoreContextMut<'_, HostState>,
-                (offset, length): (u64, u64)|
-                -> wasmtime::Result<(Result<(), String>,)> {
+                 (offset, length): (u64, u64)|
+                 -> wasmtime::Result<(Result<(), String>,)> {
                     let result = match store.data().memory_records.lock() {
-                        Ok(records) => {
-                            mark_instance_memory_reclaimable(&records, offset, length)
-                        }
+                        Ok(records) => mark_instance_memory_reclaimable(&records, offset, length),
                         Err(_) => Err("memory records mutex poisoned".to_string()),
                     };
 
