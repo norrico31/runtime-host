@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-wasmtime = "50"
-wasmtime-wasi = "50"
-wasmtime-wasi-http = "50"
+wasmtime = { path = "../../../wasmtime-runtime-fork/crates/wasmtime" }
+wasmtime-wasi = { path = "../../../wasmtime-runtime-fork/crates/wasi" }
+wasmtime-wasi-http = { path = "../../../wasmtime-runtime-fork/crates/wasi-http" }
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["server", "http1"] }
 chrono = { version = "0.4", features = ["serde"] }

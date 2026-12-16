@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use wasmtime::{LinearMemory, MemoryCreator, MemoryType, Result as WasmtimeResult};
+use wasmtime::{LinearMemory, MemoryCreator, Result as WasmtimeResult};
 
 const WASM_PAGE_SIZE: usize = 64 * 1024;
 const LINUX_PAGE_SIZE: usize = 4 * 1024;
@@ -281,31 +281,43 @@ unsafe impl Sync for RuntimeMemoryCreator {}
 unsafe impl MemoryCreator for RuntimeMemoryCreator {
     fn new_memory(
         &self,
-        _ty: MemoryType,
-        minimum: usize,
-        maximum: Option<usize>,
-        reserved_size_in_bytes: Option<usize>,
-        guard_size_in_bytes: usize,
-    ) -> Result<Box<dyn LinearMemory>, String> {
-        let capacity = reserved_size_in_bytes.or(maximum).unwrap_or(minimum);
+        request: &wasmtime::MemoryRequest<'_>,
+    ) -> Result<Box<dyn LinearMemory>, wasmtime::Error> {
+        let minimum = request.minimum();
+        let maximum = request.maximum();
+        let reserved_size_in_bytes = request.reserved_size_in_bytes();
+        let guard_size_in_bytes = request.guard_size_in_bytes();
+
+        // A zero reservation means use the declared maximum, if any.
+        let capacity = if reserved_size_in_bytes > 0 {
+            reserved_size_in_bytes
+        } else {
+            maximum.unwrap_or(minimum)
+        };
 
         if capacity < minimum {
-            return Err("memory reservation is smaller than minimum".into());
+            return Err(wasmtime::Error::msg(
+                "memory reservation is smaller than minimum",
+            ));
         }
 
         if capacity % LINUX_PAGE_SIZE != 0
             || minimum % LINUX_PAGE_SIZE != 0
             || guard_size_in_bytes % LINUX_PAGE_SIZE != 0
         {
-            return Err("memory sizes must be 4 KiB aligned".into());
+            return Err(wasmtime::Error::msg(
+                "memory sizes must be 4 KiB aligned",
+            ));
         }
 
         let mapping_len = capacity
             .checked_add(guard_size_in_bytes)
-            .ok_or_else(|| "memory mapping size overflow".to_string())?;
+            .ok_or_else(|| wasmtime::Error::msg("memory mapping size overflow"))?;
 
         if mapping_len == 0 {
-            return Err("memory mapping size must be non-zero".into());
+            return Err(wasmtime::Error::msg(
+                "memory mapping size must be non-zero",
+            ));
         }
 
         let mapping = unsafe {
@@ -320,14 +332,21 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
         };
 
         if mapping == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error().to_string());
+            return Err(wasmtime::Error::msg(
+                io::Error::last_os_error().to_string(),
+            ));
         }
 
         let base = mapping.cast::<u8>();
 
         if minimum > 0 {
-            let result =
-                unsafe { libc::mprotect(base.cast(), minimum, libc::PROT_READ | libc::PROT_WRITE) };
+            let result = unsafe {
+                libc::mprotect(
+                    base.cast(),
+                    minimum,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                )
+            };
 
             if result != 0 {
                 let error = io::Error::last_os_error();
@@ -336,11 +355,16 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
                     libc::munmap(mapping, mapping_len);
                 }
 
-                return Err(error.to_string());
+                return Err(wasmtime::Error::msg(error.to_string()));
             }
         }
 
-        let record = Arc::new(MemoryRecord::new(base, minimum, capacity, mapping_len));
+        let record = Arc::new(MemoryRecord::new(
+            base,
+            minimum,
+            capacity,
+            mapping_len,
+        ));
 
         self.registry.register(&record);
 
