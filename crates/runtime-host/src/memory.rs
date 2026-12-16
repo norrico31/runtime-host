@@ -80,6 +80,79 @@ impl MemoryRecord {
         self.current_bytes.load(Ordering::Acquire)
     }
 
+
+    pub fn reclaimable_tail_shrink_target(&self) -> Option<usize> {
+        let current_bytes = self.current_bytes();
+
+        if current_bytes <= self.minimum_bytes
+            || current_bytes % LINUX_PAGE_SIZE != 0
+        {
+            return None;
+        }
+
+        let pages = self.pages.lock().unwrap();
+
+        let current_page_count = current_bytes / LINUX_PAGE_SIZE;
+
+        if current_page_count > pages.len() {
+            return None;
+        }
+
+        // Find the beginning of the contiguous reclaimable region
+        // at the end of the current linear memory.
+        let mut tail_start_page = current_page_count;
+
+        while tail_start_page > 0 {
+            let state = &pages[tail_start_page - 1];
+
+            if matches!(
+                state,
+                PageState::Reclaimable | PageState::Reclaimed
+            ) {
+                tail_start_page -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // Convert the 4 KiB Linux page boundary into a
+        // 64 KiB Wasm page boundary.
+        let wasm_pages_per_linux_group =
+            WASM_PAGE_SIZE / LINUX_PAGE_SIZE;
+
+        let aligned_target_page =
+            tail_start_page.div_ceil(wasm_pages_per_linux_group)
+            * wasm_pages_per_linux_group;
+
+        // Never shrink below the declared minimum memory.
+        let minimum_page =
+            self.minimum_bytes.div_ceil(WASM_PAGE_SIZE)
+            * wasm_pages_per_linux_group;
+
+        let target_page = aligned_target_page.max(minimum_page);
+
+        if target_page >= current_page_count {
+            return None;
+        }
+
+        // Verify the entire region that would be removed.
+        let tail_is_safe = pages[target_page..current_page_count]
+            .iter()
+            .all(|state| {
+                matches!(
+                    state,
+                    PageState::Reclaimable | PageState::Reclaimed
+                )
+            });
+
+        if !tail_is_safe {
+            return None;
+        }
+
+        Some(target_page * LINUX_PAGE_SIZE)
+    }
+
+
     fn validate_range(&self, offset: usize, length: usize) -> Result<(usize, usize), String> {
         if length == 0 {
             return Err("memory range must not be empty".into());
