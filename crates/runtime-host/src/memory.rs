@@ -29,6 +29,7 @@ enum PageState {
 pub struct MemoryRecord {
     base: AtomicUsize,
     current_bytes: AtomicUsize,
+    minimum_bytes: usize,
     capacity_bytes: usize,
     mapping_len: usize,
     reclaimed_bytes: AtomicUsize,
@@ -36,7 +37,13 @@ pub struct MemoryRecord {
 }
 
 impl MemoryRecord {
-    fn new(base: *mut u8, current_bytes: usize, capacity_bytes: usize, mapping_len: usize) -> Self {
+    fn new(
+        base: *mut u8,
+        current_bytes: usize,
+        minimum_bytes: usize,
+        capacity_bytes: usize,
+        mapping_len: usize,
+    ) -> Self {
         let page_count = capacity_bytes / LINUX_PAGE_SIZE;
         let committed_pages = current_bytes / LINUX_PAGE_SIZE;
 
@@ -49,6 +56,7 @@ impl MemoryRecord {
         Self {
             base: AtomicUsize::new(base as usize),
             current_bytes: AtomicUsize::new(current_bytes),
+            minimum_bytes,
             capacity_bytes,
             mapping_len,
             reclaimed_bytes: AtomicUsize::new(0),
@@ -62,6 +70,14 @@ impl MemoryRecord {
             capacity_bytes: self.capacity_bytes,
             reclaimed_bytes: self.reclaimed_bytes.load(Ordering::Acquire),
         }
+    }
+
+    pub fn base_address(&self) -> usize {
+        self.base.load(Ordering::Acquire)
+    }
+
+    pub fn current_bytes(&self) -> usize {
+        self.current_bytes.load(Ordering::Acquire)
     }
 
     fn validate_range(&self, offset: usize, length: usize) -> Result<(usize, usize), String> {
@@ -220,6 +236,11 @@ impl MemoryRecord {
 
         Ok(resident_pages * LINUX_PAGE_SIZE)
     }
+
+    pub fn minimum_bytes(&self) -> usize {
+        self.minimum_bytes
+    }
+
 }
 
 pub struct MemoryRegistry {
@@ -360,10 +381,11 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
         }
 
         let record = Arc::new(MemoryRecord::new(
-            base,
-            minimum,
-            capacity,
-            mapping_len,
+                base,
+                minimum,
+                minimum,
+                capacity,
+                mapping_len,
         ));
 
         self.registry.register(&record);
@@ -393,7 +415,7 @@ unsafe impl LinearMemory for LinuxLinearMemory {
 
         if new_size < current {
             return Err(wasmtime::Error::msg(
-                "linear memory shrinking is not supported",
+                    "grow_to cannot shrink linear memory",
             ));
         }
 
@@ -444,9 +466,116 @@ unsafe impl LinearMemory for LinuxLinearMemory {
         Ok(())
     }
 
+    unsafe fn shrink_to(&mut self, new_size: usize) -> WasmtimeResult<()> {
+        let current = self.byte_size();
+
+        if new_size > current {
+            return Err(wasmtime::Error::msg(
+                    "new memory size exceeds current memory size",
+            ));
+        }
+
+        if new_size < self.record.minimum_bytes {
+            return Err(wasmtime::Error::msg(
+                    "new memory size is below the declared minimum",
+            ));
+        }
+
+        if new_size % WASM_PAGE_SIZE != 0 {
+            return Err(wasmtime::Error::msg(
+                    "new memory size must be 64 KiB aligned",
+            ));
+        }
+
+        if new_size == current {
+            return Ok(());
+        }
+
+        let base = self.record.base.load(Ordering::Acquire);
+
+        if base == 0 {
+            return Err(wasmtime::Error::msg(
+                    "linear memory has been released",
+            ));
+        }
+
+        let length = current - new_size;
+        let address = unsafe { (base as *mut u8).add(new_size) };
+
+        // Keep page-state updates serialized with reclaim operations.
+        let mut pages = self.record.pages.lock().unwrap();
+
+        let first_page = new_size / LINUX_PAGE_SIZE;
+        let last_page = current / LINUX_PAGE_SIZE;
+
+        if pages[first_page..last_page]
+            .iter()
+            .any(|state| {
+                !matches!(state, PageState::Reclaimable | PageState::Reclaimed)
+            })
+        {
+            return Err(wasmtime::Error::msg(
+                "cannot shrink memory: tail contains pages not confirmed free by guest allocator",
+            ));
+        }
+
+        // Discard the physical anonymous pages before making the range
+        // inaccessible. This ensures that future growth observes zeroes.
+        let madvise_result = unsafe {
+            libc::madvise(
+                address.cast(),
+                length,
+                libc::MADV_DONTNEED,
+            )
+        };
+
+        if madvise_result != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+
+        // Remove guest access to the logically shrunk tail.
+        let mprotect_result = unsafe {
+            libc::mprotect(
+                address.cast(),
+                length,
+                libc::PROT_NONE,
+            )
+        };
+
+        if mprotect_result != 0 {
+            // MADV_DONTNEED succeeded, so the pages have been discarded,
+            // but remain accessible because mprotect failed.
+            for page in first_page..last_page {
+                pages[page] = PageState::Allocated;
+            }
+
+            self.record
+                .reclaimed_bytes
+                .fetch_add(length, Ordering::AcqRel);
+
+            return Err(io::Error::last_os_error().into());
+        }
+
+        // The removed range is now inaccessible and reserved again.
+        for page in first_page..last_page {
+            pages[page] = PageState::Reserved;
+        }
+
+        self.record
+            .reclaimed_bytes
+            .fetch_add(length, Ordering::AcqRel);
+
+        self.record
+            .current_bytes
+            .store(new_size, Ordering::Release);
+
+        Ok(())
+    }
+
     fn as_ptr(&self) -> *mut u8 {
         self.record.base.load(Ordering::Acquire) as *mut u8
     }
+
 }
 
 impl Drop for LinuxLinearMemory {
@@ -608,7 +737,7 @@ fn memory_record_page_reclamation() {
         }
     }
 
-    let record = MemoryRecord::new(base, SIZE, SIZE, SIZE);
+    let record = MemoryRecord::new(base, SIZE, SIZE, SIZE, SIZE);
 
     let before = read_process_memory_snapshot().unwrap();
 

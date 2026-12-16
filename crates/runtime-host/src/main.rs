@@ -278,6 +278,49 @@ impl Server {
                         }
                     }
 
+                    let shrink_target = slot.pending_shrink_target.swap(0, Ordering::AcqRel);
+
+                    if shrink_target > 0 {
+                        match slot.shrink_linear_memory(shrink_target).await {
+                            Ok((logical_removed, resident_before, resident_after)) => {
+                                server.telemetry.record(
+                                    "resource.memory.shrunk",
+                                    &server.component,
+                                    Some(&slot.id),
+                                    None,
+                                    json!({
+                                        "logical_bytes_removed": logical_removed,
+                                        "resident_bytes_before": resident_before,
+                                        "resident_bytes_after": resident_after,
+                                        "resident_reduction_bytes":
+                                            resident_before.saturating_sub(resident_after),
+                                            "mechanism": "in_place_linear_memory_shrink",
+                                            "instance_replaced": false,
+                                            "store_replaced": false,
+                                            "component_replaced": false
+                                    }),
+                                );
+
+                                println!(
+                                    "Memory shrink: instance={} removed={:.2} MiB",
+                                    slot.id,
+                                    logical_removed as f64 / (1024.0 * 1024.0)
+                                );
+                            }
+                            Err(error) => {
+                                server.telemetry.record(
+                                    "resource.memory.shrink_failed",
+                                    &server.component,
+                                    Some(&slot.id),
+                                    None,
+                                    json!({ "error": error }),
+                                );
+
+                                eprintln!("Memory shrink failed: instance={} error={}", slot.id, error);
+                            }
+                        }
+                    }
+
                     let _ = job.response_tx.send(response);
                 }
 

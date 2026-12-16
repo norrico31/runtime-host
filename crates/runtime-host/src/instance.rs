@@ -609,7 +609,9 @@ pub struct HostState {
     hooks: RuntimeHttpHooks,
     request_context: Arc<StdMutex<Option<RequestCausalContext>>>,
     pub(crate) memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
+    pub(crate) pending_shrink_target: Arc<AtomicUsize>,
 }
+
 
 impl HostState {
     pub fn set_request_context(&mut self, context: RequestCausalContext) {
@@ -628,6 +630,31 @@ impl HostState {
 
     fn configure_network(&mut self, registry: Arc<ServiceRegistry>, internal_token: Arc<String>) {
         self.hooks.configure_network(registry, internal_token);
+    }
+
+    pub fn request_memory_shrink(&self, new_size: usize) -> Result<(), String> {
+        if self.memory_records.lock().map_err(|_| {
+            "memory records mutex poisoned".to_string()
+        })?.len() != 1 {
+            return Err("expected exactly one guest memory".into());
+        }
+
+        let records = self.memory_records.lock()
+            .map_err(|_| "memory records mutex poisoned".to_string())?;
+
+        let record = &records[0];
+        let current = record.current_bytes();
+
+        if new_size >= current {
+            return Err("shrink target must be smaller than current memory".into());
+        }
+
+        if new_size < record.minimum_bytes() {
+            return Err("shrink target is below minimum memory".into());
+        }
+
+        self.pending_shrink_target.store(new_size, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -688,6 +715,7 @@ pub struct InstanceSlot {
 
     request_tx: mpsc::Sender<RequestJob>,
     request_rx: Mutex<Option<mpsc::Receiver<RequestJob>>>,
+    pub pending_shrink_target: Arc<AtomicUsize>,
 }
 
 impl InstanceSlot {
@@ -765,6 +793,89 @@ impl InstanceSlot {
 
         Ok((total_reclaimed, resident_before, resident_after))
     }
+
+    /// Shrinks the single guest linear memory in place.
+    ///
+    /// The runtime mutex prevents guest execution while memory is
+    /// being reconfigured. The guest allocator must have confirmed
+    /// that the removed tail contains no live data.
+    ///
+    /// Returns:
+    /// (logical_bytes_removed, resident_bytes_before, resident_bytes_after)
+    pub async fn shrink_linear_memory(
+        &self,
+        new_size: usize,
+    ) -> Result<(usize, usize, usize), String> {
+        if self.memory_records.len() != 1 {
+            return Err(format!(
+                "expected exactly one guest memory, found {}",
+                self.memory_records.len()
+            ));
+        }
+
+        // Wait for the executing request to finish.
+        // Queued requests remain buffered.
+        let mut runtime = self.runtime.lock().await;
+
+        let record = &self.memory_records[0];
+
+        let base = record.base_address();
+
+        if base == 0 {
+            return Err("memory mapping has been released".into());
+        }
+
+        let current_size = record.current_bytes();
+
+        if new_size >= current_size {
+            return Err(format!(
+                "new size must be smaller than current size: current={} new={}",
+                current_size, new_size
+            ));
+        }
+
+        let resident_before = record
+            .resident_bytes()
+            .map_err(|error| format!("resident memory measurement failed: {error}"))?;
+
+        let component_instance = runtime.component_instance;
+
+        let matched = unsafe {
+            component_instance.shrink_memory_matching(
+                &mut runtime.store,
+                base,
+                current_size,
+                new_size,
+            )
+        }
+        .map_err(|error| format!("Wasmtime memory shrink failed: {error}"))?;
+
+        if !matched {
+            return Err(format!(
+                "no component runtime memory matched base=0x{base:x}, size={current_size}"
+            ));
+        }
+
+        let actual_size = record.current_bytes();
+
+        if actual_size != new_size {
+            return Err(format!(
+                "memory shrink size mismatch: expected={} actual={}",
+                new_size, actual_size
+            ));
+        }
+
+        let resident_after = record
+            .resident_bytes()
+            .map_err(|error| format!("resident memory measurement failed: {error}"))?;
+
+        Ok((
+            current_size - new_size,
+            resident_before,
+            resident_after,
+        ))
+    }
+
 }
 
 /// A workload owns a pool of persistent instances.
@@ -821,6 +932,8 @@ impl InstancePool {
                 Arc::clone(&request_context),
             );
 
+            let pending_shrink_target = Arc::new(AtomicUsize::new(0));
+
             // Create exactly one Store for this persistent instance.
             let mut store = Store::new(
                 pre.engine(),
@@ -832,6 +945,7 @@ impl InstancePool {
                     hooks,
                     request_context,
                     memory_records: Arc::clone(&instance_memory_records),
+                    pending_shrink_target: Arc::clone(&pending_shrink_target),
                 },
             );
 
@@ -911,6 +1025,7 @@ impl InstancePool {
                 healthy: AtomicBool::new(true),
                 request_tx,
                 request_rx: Mutex::new(Some(request_rx)),
+                pending_shrink_target,
             }));
         }
 
