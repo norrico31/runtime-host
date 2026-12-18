@@ -609,7 +609,7 @@ pub struct HostState {
     hooks: RuntimeHttpHooks,
     request_context: Arc<StdMutex<Option<RequestCausalContext>>>,
     pub(crate) memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
-    pub(crate) pending_shrink_target: Arc<AtomicUsize>,
+    //pub(crate) pending_shrink_target: Arc<AtomicUsize>,
 }
 
 
@@ -632,30 +632,30 @@ impl HostState {
         self.hooks.configure_network(registry, internal_token);
     }
 
-    pub fn request_memory_shrink(&self, new_size: usize) -> Result<(), String> {
-        if self.memory_records.lock().map_err(|_| {
-            "memory records mutex poisoned".to_string()
-        })?.len() != 1 {
-            return Err("expected exactly one guest memory".into());
-        }
+    //pub fn request_memory_shrink(&self, new_size: usize) -> Result<(), String> {
+        //if self.memory_records.lock().map_err(|_| {
+            //"memory records mutex poisoned".to_string()
+        //})?.len() != 1 {
+            //return Err("expected exactly one guest memory".into());
+        //}
 
-        let records = self.memory_records.lock()
-            .map_err(|_| "memory records mutex poisoned".to_string())?;
+        //let records = self.memory_records.lock()
+            //.map_err(|_| "memory records mutex poisoned".to_string())?;
 
-        let record = &records[0];
-        let current = record.current_bytes();
+        //let record = &records[0];
+        //let current = record.current_bytes();
 
-        if new_size >= current {
-            return Err("shrink target must be smaller than current memory".into());
-        }
+        //if new_size >= current {
+            //return Err("shrink target must be smaller than current memory".into());
+        //}
 
-        if new_size < record.minimum_bytes() {
-            return Err("shrink target is below minimum memory".into());
-        }
+        //if new_size < record.minimum_bytes() {
+            //return Err("shrink target is below minimum memory".into());
+        //}
 
-        self.pending_shrink_target.store(new_size, Ordering::Release);
-        Ok(())
-    }
+        //self.pending_shrink_target.store(new_size, Ordering::Release);
+        //Ok(())
+    //}
 }
 
 pub(crate) fn mark_instance_memory_reclaimable(
@@ -876,6 +876,14 @@ impl InstanceSlot {
         ))
     }
 
+    pub fn reclaimable_tail_shrink_target(&self) -> Option<usize> {
+        // This prototype currently supports exactly one linear memory.
+        if self.memory_records.len() != 1 {
+            return None;
+        }
+
+        self.memory_records[0].reclaimable_tail_shrink_target()
+    }
 }
 
 /// A workload owns a pool of persistent instances.
@@ -945,7 +953,7 @@ impl InstancePool {
                     hooks,
                     request_context,
                     memory_records: Arc::clone(&instance_memory_records),
-                    pending_shrink_target: Arc::clone(&pending_shrink_target),
+                    //pending_shrink_target: Arc::clone(&pending_shrink_target),
                 },
             );
 
