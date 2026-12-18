@@ -609,7 +609,6 @@ pub struct HostState {
     hooks: RuntimeHttpHooks,
     request_context: Arc<StdMutex<Option<RequestCausalContext>>>,
     pub(crate) memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
-    //pub(crate) pending_shrink_target: Arc<AtomicUsize>,
 }
 
 
@@ -715,7 +714,6 @@ pub struct InstanceSlot {
 
     request_tx: mpsc::Sender<RequestJob>,
     request_rx: Mutex<Option<mpsc::Receiver<RequestJob>>>,
-    pub pending_shrink_target: Arc<AtomicUsize>,
 }
 
 impl InstanceSlot {
@@ -940,8 +938,6 @@ impl InstancePool {
                 Arc::clone(&request_context),
             );
 
-            let pending_shrink_target = Arc::new(AtomicUsize::new(0));
-
             // Create exactly one Store for this persistent instance.
             let mut store = Store::new(
                 pre.engine(),
@@ -953,7 +949,6 @@ impl InstancePool {
                     hooks,
                     request_context,
                     memory_records: Arc::clone(&instance_memory_records),
-                    //pending_shrink_target: Arc::clone(&pending_shrink_target),
                 },
             );
 
@@ -1033,7 +1028,6 @@ impl InstancePool {
                 healthy: AtomicBool::new(true),
                 request_tx,
                 request_rx: Mutex::new(Some(request_rx)),
-                pending_shrink_target,
             }));
         }
 

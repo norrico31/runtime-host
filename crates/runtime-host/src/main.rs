@@ -301,7 +301,7 @@ impl Server {
 
                                 // Throttle maintenance checks. A later request resets
                                 // this timestamp and starts a fresh idle interval.
-                                last_activity = tokio::time::Instant::now();
+                                //last_activity = tokio::time::Instant::now();
                             }
 
                             continue;
