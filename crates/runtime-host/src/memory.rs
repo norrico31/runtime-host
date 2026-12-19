@@ -870,7 +870,7 @@ fn memory_record_madvise_reduces_resident_pages() {
         }
     }
 
-    let record = MemoryRecord::new(base, SIZE, SIZE, SIZE);
+    let record = MemoryRecord::new(base, SIZE, SIZE, SIZE, SIZE);
 
     let before = record.resident_bytes().unwrap();
 

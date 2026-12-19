@@ -42,7 +42,7 @@ use wasmtime_wasi_http::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
-const MEMORY_SHRINK_IDLE_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(120);
+const MEMORY_SHRINK_IDLE_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(40);
 const WORKER_IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 

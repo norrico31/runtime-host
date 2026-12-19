@@ -81,6 +81,7 @@ pub struct MemoryMetricsSnapshot {
 }
 
 pub struct MemoryMetrics {
+    minimum_limit_bytes: u64,
     configured_limit_bytes: AtomicU64,
     largest_observed_linear_memory_bytes: AtomicU64,
     peak_linear_memory_bytes: AtomicU64,
@@ -101,6 +102,7 @@ pub struct MemoryMetrics {
 impl MemoryMetrics {
     pub fn new(configured_limit_bytes: u64) -> Self {
         Self {
+            minimum_limit_bytes: configured_limit_bytes,
             configured_limit_bytes: AtomicU64::new(configured_limit_bytes),
             largest_observed_linear_memory_bytes: AtomicU64::new(0),
             peak_linear_memory_bytes: AtomicU64::new(0),
@@ -152,6 +154,48 @@ impl MemoryMetrics {
             host_limit_exceeded_attempts: self.host_limit_exceeded_attempts.load(Ordering::Relaxed),
         }
     }
+
+    /// Reduce the adaptive ceiling after a successful logical memory shrink.
+    /// Never set the ceiling below the initial configured limit or current
+    /// logical linear-memory size.
+    pub fn reduce_limit_after_shrink(
+        &self,
+        current_linear_memory_bytes: u64,
+    ) -> Option<(u64, u64)> {
+        let step = MEMORY_GROWTH_STEP_BYTES;
+
+        let rounded_target = current_linear_memory_bytes
+            .checked_add(step - 1)?
+            .checked_div(step)?
+            .checked_mul(step)?;
+
+        let target_limit = rounded_target.max(self.minimum_limit_bytes);
+
+        let mut current_limit = self
+            .configured_limit_bytes
+            .load(Ordering::Acquire);
+
+        loop {
+            if target_limit >= current_limit {
+                return None;
+            }
+
+            match self.configured_limit_bytes.compare_exchange(
+                current_limit,
+                target_limit,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some((current_limit, target_limit));
+                }
+                Err(actual_limit) => {
+                    current_limit = actual_limit;
+                }
+            }
+        }
+    }
+
 }
 
 /// Select the next memory limit without replacing the existing instance.
@@ -867,10 +911,24 @@ impl InstanceSlot {
             .resident_bytes()
             .map_err(|error| format!("resident memory measurement failed: {error}"))?;
 
+        // Lower the adaptive ceiling only after Wasmtime confirms
+        // that the logical memory size has actually changed.
+        if let Some((previous_limit, new_limit)) = self
+            .memory_metrics
+                .reduce_limit_after_shrink(actual_size as u64)
+        {
+            eprintln!(
+                "Adaptive memory limit reduced: {} MiB -> {} MiB; logical_memory={} MiB",
+                previous_limit / (1024 * 1024),
+                new_limit / (1024 * 1024),
+                actual_size / (1024 * 1024),
+            );
+        }
+
         Ok((
-            current_size - new_size,
-            resident_before,
-            resident_after,
+                current_size - new_size,
+                resident_before,
+                resident_after,
         ))
     }
 
