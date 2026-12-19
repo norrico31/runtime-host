@@ -45,7 +45,6 @@ const EPOCH_TICK: Duration = Duration::from_millis(100);
 const MEMORY_SHRINK_IDLE_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(40);
 const WORKER_IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-
 type HostResponse = QueuedResponse;
 
 fn classify_runtime_error(err: &wasmtime::Error) -> &'static str {
@@ -188,7 +187,6 @@ impl Server {
     // One worker per persistent instance.
     // Each worker consumes its instance's FIFO request queue.
     // ------------------------------------------------------------
-
     fn start_workers(self: &Arc<Self>) {
         for slot in &self.pool.slots {
             let server = Arc::clone(self);
@@ -206,17 +204,13 @@ impl Server {
                     instance::MAX_QUEUED_REQUESTS
                 );
 
-                // Idle time is measured from the completion of the last request.
-                // The worker periodically wakes so it can perform maintenance even
-                // when no new request arrives.
+                // Measures idle time from the last completed request
+                // or maintenance attempt.
                 let mut last_activity = tokio::time::Instant::now();
 
                 loop {
-                    let job = match tokio::time::timeout(
-                        WORKER_IDLE_POLL_INTERVAL,
-                        receiver.recv(),
-                    )
-                    .await
+                    let job = match tokio::time::timeout(WORKER_IDLE_POLL_INTERVAL, receiver.recv())
+                        .await
                     {
                         Ok(Some(job)) => {
                             last_activity = tokio::time::Instant::now();
@@ -232,76 +226,128 @@ impl Server {
                                 && receiver.is_empty()
                                 && slot.is_healthy()
                             {
-                                if let Some(shrink_target) =
-                                    slot.reclaimable_tail_shrink_target()
-                                {
-                                    match slot.shrink_linear_memory(shrink_target).await {
-                                        Ok((
-                                            logical_removed,
-                                            resident_before,
-                                            resident_after,
-                                        )) => {
-                                            let previous_size =
-                                                shrink_target.saturating_add(logical_removed);
+                                // Create a pending target only if one does not
+                                // already exist. Do not overwrite an existing target.
+                                if slot.pending_shrink_target().is_none() {
+                                    let target = slot.request_baseline_memory_shrink();
 
-                                            server.telemetry.record(
-                                                "resource.memory.shrunk",
-                                                &server.component,
-                                                Some(&slot.id),
-                                                None,
-                                                json!({
-                                                    "reason": "idle_reclaimable_tail",
-                                                    "previous_size_bytes": previous_size,
-                                                    "new_size_bytes": shrink_target,
-                                                    "logical_bytes_removed": logical_removed,
-                                                    "resident_bytes_before": resident_before,
-                                                    "resident_bytes_after": resident_after,
-                                                    "resident_reduction_bytes":
-                                                        resident_before.saturating_sub(resident_after),
-                                                    "mechanism": "in_place_linear_memory_shrink",
-                                                    "instance_replaced": false,
-                                                    "store_replaced": false,
-                                                    "component_replaced": false
-                                                }),
-                                            );
+                                    println!(
+                                        "Memory shrink requested: instance={} target={} MiB",
+                                        slot.id,
+                                        target / (1024 * 1024),
+                                    );
+                                }
 
+                                let pending_target = slot.pending_shrink_target();
+
+                                let safe_tail_target = slot.reclaimable_tail_shrink_target();
+
+                                slot.update_shrink_eligibility(safe_tail_target);
+
+                                match (pending_target, safe_tail_target) {
+                                    (Some(pending), Some(safe_target)) => {
+                                        let pending = pending as usize;
+
+                                        // safe_tail_target is the lowest logical
+                                        // size currently safe to shrink to.
+                                        //
+                                        // Never shrink below the pending host target.
+                                        // If the safe boundary is above that target,
+                                        // perform only a partial shrink.
+                                        let shrink_target = safe_target.max(pending);
+
+                                        let current_size = slot.current_linear_memory_bytes();
+
+                                        if shrink_target < current_size && shrink_target >= pending
+                                        {
+                                            match slot.shrink_linear_memory(shrink_target).await {
+                                                Ok((
+                                                    logical_removed,
+                                                    resident_before,
+                                                    resident_after,
+                                                )) => {
+                                                    if logical_removed > 0 {
+                                                        let resident_reduction = resident_before
+                                                            .saturating_sub(resident_after);
+
+                                                        server.telemetry.record(
+                                                                    "resource.memory.shrunk",
+                                                                    &server.component,
+                                                                    Some(&slot.id),
+                                                                    None,
+                                                                    json!({
+                                                                        "previous_size_bytes": current_size,
+                                                                        "new_size_bytes": shrink_target,
+                                                                        "logical_bytes_removed": logical_removed,
+                                                                        "resident_bytes_before": resident_before,
+                                                                        "resident_bytes_after": resident_after,
+                                                                        "resident_reduction_bytes": resident_reduction,
+                                                                        "pending_target_bytes": pending,
+                                                                        "safe_tail_target_bytes": safe_target,
+                                                                        "reason": "idle_reclaimable_tail",
+                                                                        "instance_replaced": false,
+                                                                        "store_replaced": false,
+                                                                        "component_replaced": false
+                                                                    }),
+                                                                );
+
+                                                        println!(
+                                                            "Memory shrink completed: instance={} target={} MiB logical_removed={} MiB resident_before={} MiB resident_after={} MiB",
+                                                            slot.id,
+                                                            shrink_target / (1024 * 1024),
+                                                            logical_removed / (1024 * 1024),
+                                                            resident_before / (1024 * 1024),
+                                                            resident_after / (1024 * 1024),
+                                                        );
+                                                    }
+                                                }
+
+                                                Err(error) => {
+                                                    eprintln!(
+                                                        "Memory shrink deferred: instance={} target={} MiB error={}",
+                                                        slot.id,
+                                                        shrink_target / (1024 * 1024),
+                                                        error,
+                                                    );
+                                                }
+                                            }
+                                        } else {
                                             println!(
-                                                "Memory shrink: instance={} previous={:.2} MiB new={:.2} MiB removed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
+                                                "Memory shrink deferred: instance={} current={} MiB safe_target={} MiB pending_target={} MiB reason=no_shrinkable_range",
                                                 slot.id,
-                                                previous_size as f64 / (1024.0 * 1024.0),
-                                                shrink_target as f64 / (1024.0 * 1024.0),
-                                                logical_removed as f64 / (1024.0 * 1024.0),
-                                                resident_before as f64 / (1024.0 * 1024.0),
-                                                resident_after as f64 / (1024.0 * 1024.0),
-                                            );
-                                        }
-
-                                        Err(error) => {
-                                            server.telemetry.record(
-                                                "resource.memory.shrink_failed",
-                                                &server.component,
-                                                Some(&slot.id),
-                                                None,
-                                                json!({
-                                                    "reason": "idle_reclaimable_tail",
-                                                    "target_bytes": shrink_target,
-                                                    "error": error
-                                                }),
-                                            );
-
-                                            eprintln!(
-                                                "Memory shrink failed: instance={} target={:.2} MiB error={}",
-                                                slot.id,
-                                                shrink_target as f64 / (1024.0 * 1024.0),
-                                                error
+                                                current_size / (1024 * 1024),
+                                                safe_target / (1024 * 1024),
+                                                pending / (1024 * 1024),
                                             );
                                         }
                                     }
+
+                                    (Some(pending), None) => {
+                                        println!(
+                                            "Memory shrink pending: instance={} target={} MiB reason=insufficient_reclaimable_tail",
+                                            slot.id,
+                                            pending / (1024 * 1024),
+                                        );
+
+                                        server.telemetry.record(
+                                            "resource.memory.shrink_pending",
+                                            &server.component,
+                                            Some(&slot.id),
+                                            None,
+                                            json!({
+                                                "pending_target_bytes": pending,
+                                                "reason": "insufficient_reclaimable_tail"
+                                            }),
+                                        );
+                                    }
+
+                                    (None, _) => {}
                                 }
 
-                                // Throttle maintenance checks. A later request resets
-                                // this timestamp and starts a fresh idle interval.
-                                //last_activity = tokio::time::Instant::now();
+                                // Throttle maintenance checks. If no request arrives,
+                                // the next shrink evaluation happens after another
+                                // idle threshold. Incoming requests reset this timer.
+                                last_activity = tokio::time::Instant::now();
                             }
 
                             continue;
@@ -333,8 +379,7 @@ impl Server {
                         Ok((reclaimed_bytes, resident_before, resident_after))
                             if reclaimed_bytes > 0 =>
                         {
-                            let resident_reduction =
-                                resident_before.saturating_sub(resident_after);
+                            let resident_reduction = resident_before.saturating_sub(resident_after);
 
                             server.telemetry.record(
                                 "resource.memory.pages_reclaimed",
@@ -345,14 +390,14 @@ impl Server {
                                     "reclaimed_bytes": reclaimed_bytes,
                                     "reclaimed_mib":
                                         reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                    "resident_bytes_before": resident_before,
-                                    "resident_bytes_after": resident_after,
-                                    "resident_reduction_bytes": resident_reduction,
-                                    "resident_reduction_mib":
-                                        resident_reduction as f64 / (1024.0 * 1024.0),
-                                    "mechanism": "MADV_DONTNEED",
-                                    "measurement": "mincore",
-                                    "instance_replaced": false
+                                        "resident_bytes_before": resident_before,
+                                        "resident_bytes_after": resident_after,
+                                        "resident_reduction_bytes": resident_reduction,
+                                        "resident_reduction_mib":
+                                            resident_reduction as f64 / (1024.0 * 1024.0),
+                                            "mechanism": "MADV_DONTNEED",
+                                            "measurement": "mincore",
+                                            "instance_replaced": false
                                 }),
                             );
 
@@ -393,7 +438,6 @@ impl Server {
             });
         }
     }
-
     // ------------------------------------------------------------
     // REQUEST EXECUTION
     //
@@ -1347,4 +1391,3 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
-

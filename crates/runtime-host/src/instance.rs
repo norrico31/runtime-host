@@ -83,6 +83,9 @@ pub struct MemoryMetricsSnapshot {
 pub struct MemoryMetrics {
     minimum_limit_bytes: u64,
     configured_limit_bytes: AtomicU64,
+    pending_shrink_target_bytes: AtomicU64,
+    last_safe_tail_target_bytes: AtomicU64,
+    shrink_waiting_for_safe_tail: AtomicBool,
     largest_observed_linear_memory_bytes: AtomicU64,
     peak_linear_memory_bytes: AtomicU64,
     growth_attempts: AtomicU64,
@@ -102,6 +105,9 @@ pub struct MemoryMetrics {
 impl MemoryMetrics {
     pub fn new(configured_limit_bytes: u64) -> Self {
         Self {
+            pending_shrink_target_bytes: AtomicU64::new(0),
+            last_safe_tail_target_bytes: AtomicU64::new(0),
+            shrink_waiting_for_safe_tail: AtomicBool::new(false),
             minimum_limit_bytes: configured_limit_bytes,
             configured_limit_bytes: AtomicU64::new(configured_limit_bytes),
             largest_observed_linear_memory_bytes: AtomicU64::new(0),
@@ -171,9 +177,7 @@ impl MemoryMetrics {
 
         let target_limit = rounded_target.max(self.minimum_limit_bytes);
 
-        let mut current_limit = self
-            .configured_limit_bytes
-            .load(Ordering::Acquire);
+        let mut current_limit = self.configured_limit_bytes.load(Ordering::Acquire);
 
         loop {
             if target_limit >= current_limit {
@@ -196,6 +200,54 @@ impl MemoryMetrics {
         }
     }
 
+    pub fn request_shrink(&self, target_bytes: u64) {
+        if target_bytes == 0 {
+            return;
+        }
+
+        self.pending_shrink_target_bytes
+            .store(target_bytes, Ordering::Release);
+    }
+
+    pub fn pending_shrink_target(&self) -> Option<u64> {
+        match self.pending_shrink_target_bytes.load(Ordering::Acquire) {
+            0 => None,
+            target => Some(target),
+        }
+    }
+
+    pub fn update_shrink_eligibility(&self, safe_target: Option<usize>) {
+        match safe_target {
+            Some(target) => {
+                self.last_safe_tail_target_bytes
+                    .store(target as u64, Ordering::Release);
+
+                self.shrink_waiting_for_safe_tail
+                    .store(false, Ordering::Release);
+            }
+            None => {
+                self.last_safe_tail_target_bytes.store(0, Ordering::Release);
+
+                self.shrink_waiting_for_safe_tail
+                    .store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn complete_pending_shrink_if_reached(&self, current_bytes: u64) {
+        let Some(target) = self.pending_shrink_target() else {
+            return;
+        };
+
+        if current_bytes <= target {
+            self.pending_shrink_target_bytes
+                .compare_exchange(target, 0, Ordering::AcqRel, Ordering::Acquire)
+                .ok();
+
+            self.shrink_waiting_for_safe_tail
+                .store(false, Ordering::Release);
+        }
+    }
 }
 
 /// Select the next memory limit without replacing the existing instance.
@@ -655,7 +707,6 @@ pub struct HostState {
     pub(crate) memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
 }
 
-
 impl HostState {
     pub fn set_request_context(&mut self, context: RequestCausalContext) {
         *self
@@ -676,28 +727,28 @@ impl HostState {
     }
 
     //pub fn request_memory_shrink(&self, new_size: usize) -> Result<(), String> {
-        //if self.memory_records.lock().map_err(|_| {
-            //"memory records mutex poisoned".to_string()
-        //})?.len() != 1 {
-            //return Err("expected exactly one guest memory".into());
-        //}
+    //if self.memory_records.lock().map_err(|_| {
+    //"memory records mutex poisoned".to_string()
+    //})?.len() != 1 {
+    //return Err("expected exactly one guest memory".into());
+    //}
 
-        //let records = self.memory_records.lock()
-            //.map_err(|_| "memory records mutex poisoned".to_string())?;
+    //let records = self.memory_records.lock()
+    //.map_err(|_| "memory records mutex poisoned".to_string())?;
 
-        //let record = &records[0];
-        //let current = record.current_bytes();
+    //let record = &records[0];
+    //let current = record.current_bytes();
 
-        //if new_size >= current {
-            //return Err("shrink target must be smaller than current memory".into());
-        //}
+    //if new_size >= current {
+    //return Err("shrink target must be smaller than current memory".into());
+    //}
 
-        //if new_size < record.minimum_bytes() {
-            //return Err("shrink target is below minimum memory".into());
-        //}
+    //if new_size < record.minimum_bytes() {
+    //return Err("shrink target is below minimum memory".into());
+    //}
 
-        //self.pending_shrink_target.store(new_size, Ordering::Release);
-        //Ok(())
+    //self.pending_shrink_target.store(new_size, Ordering::Release);
+    //Ok(())
     //}
 }
 
@@ -876,12 +927,24 @@ impl InstanceSlot {
             ));
         }
 
+        // Do not allow the host to shrink below the guest memory's declared minimum.
+        let minimum_size = record.minimum_bytes();
+
+        if new_size < minimum_size {
+            return Err(format!(
+                "new size is below declared memory minimum: minimum={} new={}",
+                minimum_size, new_size
+            ));
+        }
+
         let resident_before = record
             .resident_bytes()
             .map_err(|error| format!("resident memory measurement failed: {error}"))?;
 
         let component_instance = runtime.component_instance;
 
+        // Wasmtime verifies that the component memory matches the expected
+        // base address and current size before performing the shrink.
         let matched = unsafe {
             component_instance.shrink_memory_matching(
                 &mut runtime.store,
@@ -898,6 +961,7 @@ impl InstanceSlot {
             ));
         }
 
+        // Confirm that the host memory record reflects the new logical size.
         let actual_size = record.current_bytes();
 
         if actual_size != new_size {
@@ -911,11 +975,11 @@ impl InstanceSlot {
             .resident_bytes()
             .map_err(|error| format!("resident memory measurement failed: {error}"))?;
 
-        // Lower the adaptive ceiling only after Wasmtime confirms
+        // Lower the adaptive growth ceiling only after Wasmtime confirms
         // that the logical memory size has actually changed.
         if let Some((previous_limit, new_limit)) = self
             .memory_metrics
-                .reduce_limit_after_shrink(actual_size as u64)
+            .reduce_limit_after_shrink(actual_size as u64)
         {
             eprintln!(
                 "Adaptive memory limit reduced: {} MiB -> {} MiB; logical_memory={} MiB",
@@ -925,13 +989,13 @@ impl InstanceSlot {
             );
         }
 
-        Ok((
-                current_size - new_size,
-                resident_before,
-                resident_after,
-        ))
-    }
+        // Clear the pending target only when the actual logical memory
+        // has reached or gone below the host-requested target.
+        self.memory_metrics
+            .complete_pending_shrink_if_reached(actual_size as u64);
 
+        Ok((current_size - actual_size, resident_before, resident_after))
+    }
     pub fn reclaimable_tail_shrink_target(&self) -> Option<usize> {
         // This prototype currently supports exactly one linear memory.
         if self.memory_records.len() != 1 {
@@ -939,6 +1003,28 @@ impl InstanceSlot {
         }
 
         self.memory_records[0].reclaimable_tail_shrink_target()
+    }
+
+    pub fn request_baseline_memory_shrink(&self) -> u64 {
+        let target = self.memory_metrics.minimum_limit_bytes;
+
+        self.memory_metrics.request_shrink(target);
+        target
+    }
+
+    pub fn pending_shrink_target(&self) -> Option<u64> {
+        self.memory_metrics.pending_shrink_target()
+    }
+
+    pub fn update_shrink_eligibility(&self, safe_target: Option<usize>) {
+        self.memory_metrics.update_shrink_eligibility(safe_target);
+    }
+
+    pub fn current_linear_memory_bytes(&self) -> usize {
+        self.memory_records
+            .first()
+            .map(|record| record.current_bytes())
+            .unwrap_or(0)
     }
 }
 

@@ -80,13 +80,10 @@ impl MemoryRecord {
         self.current_bytes.load(Ordering::Acquire)
     }
 
-
     pub fn reclaimable_tail_shrink_target(&self) -> Option<usize> {
         let current_bytes = self.current_bytes();
 
-        if current_bytes <= self.minimum_bytes
-            || current_bytes % LINUX_PAGE_SIZE != 0
-        {
+        if current_bytes <= self.minimum_bytes || current_bytes % LINUX_PAGE_SIZE != 0 {
             return None;
         }
 
@@ -105,10 +102,7 @@ impl MemoryRecord {
         while tail_start_page > 0 {
             let state = &pages[tail_start_page - 1];
 
-            if matches!(
-                state,
-                PageState::Reclaimable | PageState::Reclaimed
-            ) {
+            if matches!(state, PageState::Reclaimable | PageState::Reclaimed) {
                 tail_start_page -= 1;
             } else {
                 break;
@@ -117,17 +111,13 @@ impl MemoryRecord {
 
         // Convert the 4 KiB Linux page boundary into a
         // 64 KiB Wasm page boundary.
-        let wasm_pages_per_linux_group =
-            WASM_PAGE_SIZE / LINUX_PAGE_SIZE;
+        let wasm_pages_per_linux_group = WASM_PAGE_SIZE / LINUX_PAGE_SIZE;
 
         let aligned_target_page =
-            tail_start_page.div_ceil(wasm_pages_per_linux_group)
-            * wasm_pages_per_linux_group;
+            tail_start_page.div_ceil(wasm_pages_per_linux_group) * wasm_pages_per_linux_group;
 
         // Never shrink below the declared minimum memory.
-        let minimum_page =
-            self.minimum_bytes.div_ceil(WASM_PAGE_SIZE)
-            * wasm_pages_per_linux_group;
+        let minimum_page = self.minimum_bytes.div_ceil(WASM_PAGE_SIZE) * wasm_pages_per_linux_group;
 
         let target_page = aligned_target_page.max(minimum_page);
 
@@ -138,12 +128,7 @@ impl MemoryRecord {
         // Verify the entire region that would be removed.
         let tail_is_safe = pages[target_page..current_page_count]
             .iter()
-            .all(|state| {
-                matches!(
-                    state,
-                    PageState::Reclaimable | PageState::Reclaimed
-                )
-            });
+            .all(|state| matches!(state, PageState::Reclaimable | PageState::Reclaimed));
 
         if !tail_is_safe {
             return None;
@@ -151,7 +136,6 @@ impl MemoryRecord {
 
         Some(target_page * LINUX_PAGE_SIZE)
     }
-
 
     fn validate_range(&self, offset: usize, length: usize) -> Result<(usize, usize), String> {
         if length == 0 {
@@ -313,7 +297,6 @@ impl MemoryRecord {
     pub fn minimum_bytes(&self) -> usize {
         self.minimum_bytes
     }
-
 }
 
 pub struct MemoryRegistry {
@@ -399,9 +382,7 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
             || minimum % LINUX_PAGE_SIZE != 0
             || guard_size_in_bytes % LINUX_PAGE_SIZE != 0
         {
-            return Err(wasmtime::Error::msg(
-                "memory sizes must be 4 KiB aligned",
-            ));
+            return Err(wasmtime::Error::msg("memory sizes must be 4 KiB aligned"));
         }
 
         let mapping_len = capacity
@@ -409,9 +390,7 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
             .ok_or_else(|| wasmtime::Error::msg("memory mapping size overflow"))?;
 
         if mapping_len == 0 {
-            return Err(wasmtime::Error::msg(
-                "memory mapping size must be non-zero",
-            ));
+            return Err(wasmtime::Error::msg("memory mapping size must be non-zero"));
         }
 
         let mapping = unsafe {
@@ -426,21 +405,14 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
         };
 
         if mapping == libc::MAP_FAILED {
-            return Err(wasmtime::Error::msg(
-                io::Error::last_os_error().to_string(),
-            ));
+            return Err(wasmtime::Error::msg(io::Error::last_os_error().to_string()));
         }
 
         let base = mapping.cast::<u8>();
 
         if minimum > 0 {
-            let result = unsafe {
-                libc::mprotect(
-                    base.cast(),
-                    minimum,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
+            let result =
+                unsafe { libc::mprotect(base.cast(), minimum, libc::PROT_READ | libc::PROT_WRITE) };
 
             if result != 0 {
                 let error = io::Error::last_os_error();
@@ -454,11 +426,11 @@ unsafe impl MemoryCreator for RuntimeMemoryCreator {
         }
 
         let record = Arc::new(MemoryRecord::new(
-                base,
-                minimum,
-                minimum,
-                capacity,
-                mapping_len,
+            base,
+            minimum,
+            minimum,
+            capacity,
+            mapping_len,
         ));
 
         self.registry.register(&record);
@@ -487,9 +459,7 @@ unsafe impl LinearMemory for LinuxLinearMemory {
         let current = self.byte_size();
 
         if new_size < current {
-            return Err(wasmtime::Error::msg(
-                    "grow_to cannot shrink linear memory",
-            ));
+            return Err(wasmtime::Error::msg("grow_to cannot shrink linear memory"));
         }
 
         if new_size > self.record.capacity_bytes {
@@ -544,19 +514,19 @@ unsafe impl LinearMemory for LinuxLinearMemory {
 
         if new_size > current {
             return Err(wasmtime::Error::msg(
-                    "new memory size exceeds current memory size",
+                "new memory size exceeds current memory size",
             ));
         }
 
         if new_size < self.record.minimum_bytes {
             return Err(wasmtime::Error::msg(
-                    "new memory size is below the declared minimum",
+                "new memory size is below the declared minimum",
             ));
         }
 
         if new_size % WASM_PAGE_SIZE != 0 {
             return Err(wasmtime::Error::msg(
-                    "new memory size must be 64 KiB aligned",
+                "new memory size must be 64 KiB aligned",
             ));
         }
 
@@ -567,9 +537,7 @@ unsafe impl LinearMemory for LinuxLinearMemory {
         let base = self.record.base.load(Ordering::Acquire);
 
         if base == 0 {
-            return Err(wasmtime::Error::msg(
-                    "linear memory has been released",
-            ));
+            return Err(wasmtime::Error::msg("linear memory has been released"));
         }
 
         let length = current - new_size;
@@ -583,9 +551,7 @@ unsafe impl LinearMemory for LinuxLinearMemory {
 
         if pages[first_page..last_page]
             .iter()
-            .any(|state| {
-                !matches!(state, PageState::Reclaimable | PageState::Reclaimed)
-            })
+            .any(|state| !matches!(state, PageState::Reclaimable | PageState::Reclaimed))
         {
             return Err(wasmtime::Error::msg(
                 "cannot shrink memory: tail contains pages not confirmed free by guest allocator",
@@ -594,26 +560,14 @@ unsafe impl LinearMemory for LinuxLinearMemory {
 
         // Discard the physical anonymous pages before making the range
         // inaccessible. This ensures that future growth observes zeroes.
-        let madvise_result = unsafe {
-            libc::madvise(
-                address.cast(),
-                length,
-                libc::MADV_DONTNEED,
-            )
-        };
+        let madvise_result = unsafe { libc::madvise(address.cast(), length, libc::MADV_DONTNEED) };
 
         if madvise_result != 0 {
             return Err(io::Error::last_os_error().into());
         }
 
         // Remove guest access to the logically shrunk tail.
-        let mprotect_result = unsafe {
-            libc::mprotect(
-                address.cast(),
-                length,
-                libc::PROT_NONE,
-            )
-        };
+        let mprotect_result = unsafe { libc::mprotect(address.cast(), length, libc::PROT_NONE) };
 
         if mprotect_result != 0 {
             // MADV_DONTNEED succeeded, so the pages have been discarded,
@@ -638,9 +592,7 @@ unsafe impl LinearMemory for LinuxLinearMemory {
             .reclaimed_bytes
             .fetch_add(length, Ordering::AcqRel);
 
-        self.record
-            .current_bytes
-            .store(new_size, Ordering::Release);
+        self.record.current_bytes.store(new_size, Ordering::Release);
 
         Ok(())
     }
@@ -648,7 +600,6 @@ unsafe impl LinearMemory for LinuxLinearMemory {
     fn as_ptr(&self) -> *mut u8 {
         self.record.base.load(Ordering::Acquire) as *mut u8
     }
-
 }
 
 impl Drop for LinuxLinearMemory {
