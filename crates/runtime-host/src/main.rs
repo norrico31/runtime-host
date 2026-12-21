@@ -291,6 +291,34 @@ impl Server {
                                                                     }),
                                                                 );
 
+                                                        if let Some(pending_target) =
+                                                            slot.pending_shrink_target()
+                                                        {
+                                                            let current_size =
+                                                                slot.current_linear_memory_bytes();
+
+                                                            server.telemetry.record(
+                                                                "resource.memory.shrink_pending",
+                                                                &server.component,
+                                                                Some(&slot.id),
+                                                                None,
+                                                                json!({
+                                                                    "pending_target_bytes": pending_target,
+                                                                    "current_linear_memory_bytes": current_size,
+                                                                    "safe_tail_target_bytes": shrink_target,
+                                                                    "reason": "target_not_reached",
+                                                                    "last_shrink_logical_bytes_removed": logical_removed,
+                                                                }),
+                                                            );
+
+                                                            println!(
+                                                                "Memory shrink still pending: instance={} target={} MiB current={} MiB reason=target_not_reached",
+                                                                slot.id,
+                                                                pending_target / (1024 * 1024),
+                                                                current_size / (1024 * 1024),
+                                                            );
+                                                        }
+
                                                         println!(
                                                             "Memory shrink completed: instance={} target={} MiB logical_removed={} MiB resident_before={} MiB resident_after={} MiB",
                                                             slot.id,
