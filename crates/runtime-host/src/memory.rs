@@ -83,58 +83,64 @@ impl MemoryRecord {
     pub fn reclaimable_tail_shrink_target(&self) -> Option<usize> {
         let current_bytes = self.current_bytes();
 
-        if current_bytes <= self.minimum_bytes || current_bytes % LINUX_PAGE_SIZE != 0 {
+        if current_bytes <= self.minimum_bytes
+            || current_bytes % WASM_PAGE_SIZE != 0
+        {
             return None;
         }
 
         let pages = self.pages.lock().unwrap();
-
         let current_page_count = current_bytes / LINUX_PAGE_SIZE;
 
         if current_page_count > pages.len() {
             return None;
         }
 
-        // Find the beginning of the contiguous reclaimable region
-        // at the end of the current linear memory.
         let mut tail_start_page = current_page_count;
 
         while tail_start_page > 0 {
-            let state = &pages[tail_start_page - 1];
-
-            if matches!(state, PageState::Reclaimable | PageState::Reclaimed) {
+            if matches!(
+                pages[tail_start_page - 1],
+                PageState::Reclaimable | PageState::Reclaimed
+            ) {
                 tail_start_page -= 1;
             } else {
                 break;
             }
         }
 
-        // Convert the 4 KiB Linux page boundary into a
-        // 64 KiB Wasm page boundary.
-        let wasm_pages_per_linux_group = WASM_PAGE_SIZE / LINUX_PAGE_SIZE;
-
-        let aligned_target_page =
-            tail_start_page.div_ceil(wasm_pages_per_linux_group) * wasm_pages_per_linux_group;
-
-        // Never shrink below the declared minimum memory.
-        let minimum_page = self.minimum_bytes.div_ceil(WASM_PAGE_SIZE) * wasm_pages_per_linux_group;
-
-        let target_page = aligned_target_page.max(minimum_page);
-
-        if target_page >= current_page_count {
+        if tail_start_page == current_page_count {
             return None;
         }
 
-        // Verify the entire region that would be removed.
-        let tail_is_safe = pages[target_page..current_page_count]
+        let safe_tail_start_bytes = tail_start_page * LINUX_PAGE_SIZE;
+
+        // Shrinking must start at or after the first safe page.
+        let aligned_target_bytes =
+            safe_tail_start_bytes.div_ceil(WASM_PAGE_SIZE) * WASM_PAGE_SIZE;
+
+        let minimum_bytes =
+            self.minimum_bytes.div_ceil(WASM_PAGE_SIZE) * WASM_PAGE_SIZE;
+
+        let target_bytes = aligned_target_bytes.max(minimum_bytes);
+
+        if target_bytes >= current_bytes {
+            return None;
+        }
+
+        let first_page = target_bytes / LINUX_PAGE_SIZE;
+
+        let tail_is_safe = pages[first_page..current_page_count]
             .iter()
-            .all(|state| matches!(state, PageState::Reclaimable | PageState::Reclaimed));
+            .all(|state| {
+                matches!(state, PageState::Reclaimable | PageState::Reclaimed)
+            });
 
         if !tail_is_safe {
             return None;
         }
 
-        Some(target_page * LINUX_PAGE_SIZE)
+        Some(target_bytes)
     }
 
     fn validate_range(&self, offset: usize, length: usize) -> Result<(usize, usize), String> {
