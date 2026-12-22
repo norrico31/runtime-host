@@ -1157,13 +1157,7 @@ async fn main() -> Result<()> {
 
     let engine = Engine::new(&wasmtime_config)?;
 
-    //println!("Wasmtime engine initialized successfully.");
-    //println!("Custom host linear-memory allocator: enabled");
-    //println!("Linux memory tracking registry: enabled");
-    //println!("Wasmtime engine initialized successfully.");
-
     // PHASE 1: HOST-MANAGED ARTIFACT BUILD
-
     let artifacts = artifact::build_configured_artifacts(&runtime_config)?;
 
     let preflighted_workloads =
@@ -1333,8 +1327,9 @@ async fn main() -> Result<()> {
         service_registry.len()
     );
 
-    // PHASE 5: DEFAULT GATEWAY
+    host_resources::spawn_periodic_observer(std::time::Duration::from_secs(1));
 
+    // PHASE 5: DEFAULT GATEWAY
     let gateway_listener = if let Some(gateway_config) = &runtime_config.gateway {
         if gateway_config.enabled {
             let gateway =

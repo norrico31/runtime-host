@@ -1,3 +1,4 @@
+use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
     fs, io,
@@ -241,4 +242,125 @@ pub fn read_snapshot() -> io::Result<HostResourceSnapshot> {
         memory_pressure,
         cpu_pressure,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct CpuUsageSample {
+    /// Number of CPU cores consumed on average.
+    pub usage_cores: f64,
+
+    /// Percentage of the configured CPU quota, if limited.
+    pub quota_usage_percent: Option<f64>,
+}
+
+#[derive(Default)]
+pub struct CpuUsageTracker {
+    previous_usage_usec: Option<u64>,
+    previous_time: Option<Instant>,
+}
+
+impl CpuUsageTracker {
+    pub fn update(&mut self, snapshot: &HostResourceSnapshot) -> Option<CpuUsageSample> {
+        let now = Instant::now();
+        let current_usage = snapshot.cpu.usage_usec?;
+
+        let previous_usage = self.previous_usage_usec.replace(current_usage);
+        let previous_time = self.previous_time.replace(now);
+
+        let (Some(previous_usage), Some(previous_time)) = (previous_usage, previous_time) else {
+            return None;
+        };
+
+        let elapsed = now.duration_since(previous_time).as_secs_f64();
+
+        if elapsed <= 0.0 || current_usage < previous_usage {
+            return None;
+        }
+
+        let delta_usec = current_usage - previous_usage;
+        let elapsed_usec = elapsed * 1_000_000.0;
+
+        let usage_cores = delta_usec as f64 / elapsed_usec;
+
+        let quota_usage_percent = match (snapshot.cpu.quota_usec, snapshot.cpu.period_usec) {
+            (Some(quota), Some(period)) if quota > 0 && period > 0 => {
+                let allowed_cores = quota as f64 / period as f64;
+
+                Some((usage_cores / allowed_cores) * 100.0)
+            }
+            _ => None,
+        };
+
+        Some(CpuUsageSample {
+            usage_cores,
+            quota_usage_percent,
+        })
+    }
+}
+
+fn mib(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(value) => format!("{:.2}", value as f64 / 1_048_576.0),
+        None => "unavailable".to_string(),
+    }
+}
+
+pub fn spawn_periodic_observer(period: Duration) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(period);
+        let mut cpu_tracker = CpuUsageTracker::default();
+
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            interval.tick().await;
+
+            match read_snapshot() {
+                Ok(snapshot) => {
+                    let cpu = cpu_tracker.update(&snapshot);
+
+                    let cpu_text = match cpu {
+                        Some(sample) => match sample.quota_usage_percent {
+                            Some(percent) => format!(
+                                "{:.2} cores, quota_usage={:.2}%",
+                                sample.usage_cores, percent
+                            ),
+                            None => format!("{:.2} cores, quota=unlimited", sample.usage_cores),
+                        },
+                        None => "warming_up".to_string(),
+                    };
+
+                    println!(
+                        "[host_resources] \
+                         cgroup={} \
+                         memory_current_mib={} \
+                         memory_anon_mib={} \
+                         memory_file_mib={} \
+                         memory_limit_mib={} \
+                         cpu={} \
+                         memory_psi_some_avg10={:?} \
+                         memory_psi_full_avg10={:?} \
+                         cpu_psi_some_avg10={:?} \
+                         oom={} \
+                         oom_kill={}",
+                        snapshot.cgroup_path.display(),
+                        mib(snapshot.memory.current_bytes),
+                        mib(snapshot.memory.anon_bytes),
+                        mib(snapshot.memory.file_bytes),
+                        mib(snapshot.memory.max_bytes),
+                        cpu_text,
+                        snapshot.memory_pressure.some_avg10,
+                        snapshot.memory_pressure.full_avg10,
+                        snapshot.cpu_pressure.some_avg10,
+                        snapshot.memory.oom.unwrap_or(0),
+                        snapshot.memory.oom_kill.unwrap_or(0),
+                    );
+                }
+
+                Err(error) => {
+                    eprintln!("[host_resources] observation_failed error={}", error);
+                }
+            }
+        }
+    });
 }
