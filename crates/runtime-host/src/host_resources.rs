@@ -319,6 +319,8 @@ pub fn spawn_periodic_observer(period: Duration) {
                 Ok(snapshot) => {
                     let cpu = cpu_tracker.update(&snapshot);
 
+                    let pressure = classify_host_pressure(&snapshot, cpu.as_ref());
+
                     let cpu_text = match cpu {
                         Some(sample) => match sample.quota_usage_percent {
                             Some(percent) => format!(
@@ -331,29 +333,42 @@ pub fn spawn_periodic_observer(period: Duration) {
                     };
 
                     println!(
-                        "[host_resources] \
-                         cgroup={} \
-                         memory_current_mib={} \
-                         memory_anon_mib={} \
-                         memory_file_mib={} \
-                         memory_limit_mib={} \
-                         cpu={} \
-                         memory_psi_some_avg10={:?} \
-                         memory_psi_full_avg10={:?} \
-                         cpu_psi_some_avg10={:?} \
-                         oom={} \
-                         oom_kill={}",
+                        "[host_resources] cgroup={} \
+        memory_current_mib={} \
+        memory_anon_mib={} \
+        memory_file_mib={} \
+        memory_limit_mib={} \
+        cpu={} \
+        memory_psi_some_avg10={:?} \
+        memory_psi_full_avg10={:?} \
+        cpu_psi_some_avg10={:?} \
+        cpu_psi_full_avg10={:?} \
+        oom={} \
+        oom_kill={} \
+        memory_pressure_level={:?} \
+        cpu_pressure_level={:?} \
+        overall_pressure_level={:?} \
+        pressure_reasons={:?}",
                         snapshot.cgroup_path.display(),
                         mib(snapshot.memory.current_bytes),
                         mib(snapshot.memory.anon_bytes),
                         mib(snapshot.memory.file_bytes),
-                        mib(snapshot.memory.max_bytes),
+                        snapshot
+                            .memory
+                            .max_bytes
+                            .map(|bytes| mib(Some(bytes)))
+                            .unwrap_or_else(|| "unlimited".to_string()),
                         cpu_text,
                         snapshot.memory_pressure.some_avg10,
                         snapshot.memory_pressure.full_avg10,
                         snapshot.cpu_pressure.some_avg10,
+                        snapshot.cpu_pressure.full_avg10,
                         snapshot.memory.oom.unwrap_or(0),
                         snapshot.memory.oom_kill.unwrap_or(0),
+                        pressure.memory_level,
+                        pressure.cpu_level,
+                        pressure.overall_level,
+                        pressure.reasons,
                     );
                 }
 
@@ -363,4 +378,187 @@ pub fn spawn_periodic_observer(period: Duration) {
             }
         }
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PressureLevel {
+    Normal,
+    Elevated,
+    High,
+    Critical,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostPressureReport {
+    pub memory_level: PressureLevel,
+    pub cpu_level: PressureLevel,
+    pub overall_level: PressureLevel,
+
+    pub memory_utilization_percent: Option<f64>,
+    pub reasons: Vec<String>,
+}
+
+fn classify_psi(
+    some_avg10: Option<f64>,
+    full_avg10: Option<f64>,
+    elevated: f64,
+    high: f64,
+    critical: f64,
+) -> PressureLevel {
+    let some = some_avg10.unwrap_or(0.0);
+    let full = full_avg10.unwrap_or(0.0);
+
+    if some >= critical || full >= 2.0 {
+        PressureLevel::Critical
+    } else if some >= high || full >= 0.5 {
+        PressureLevel::High
+    } else if some >= elevated || full > 0.0 {
+        PressureLevel::Elevated
+    } else {
+        PressureLevel::Normal
+    }
+}
+
+pub fn classify_host_pressure(
+    snapshot: &HostResourceSnapshot,
+    cpu_sample: Option<&CpuUsageSample>,
+) -> HostPressureReport {
+    let mut reasons = Vec::new();
+
+    // Memory pressure from PSI.
+    let mut memory_level = classify_psi(
+        snapshot.memory_pressure.some_avg10,
+        snapshot.memory_pressure.full_avg10,
+        1.0,
+        5.0,
+        10.0,
+    );
+
+    if memory_level != PressureLevel::Normal {
+        reasons.push(format!(
+            "memory_psi_some_avg10={:?}",
+            snapshot.memory_pressure.some_avg10
+        ));
+    }
+
+    // Memory utilization, only when a finite cgroup limit exists.
+    let memory_utilization_percent =
+        match (snapshot.memory.current_bytes, snapshot.memory.max_bytes) {
+            (Some(current), Some(max)) if max > 0 => Some(current as f64 / max as f64 * 100.0),
+            _ => None,
+        };
+
+    if let Some(utilization) = memory_utilization_percent {
+        let utilization_level = if utilization >= 95.0 {
+            PressureLevel::Critical
+        } else if utilization >= 90.0 {
+            PressureLevel::High
+        } else if utilization >= 80.0 {
+            PressureLevel::Elevated
+        } else {
+            PressureLevel::Normal
+        };
+
+        if utilization_level > memory_level {
+            memory_level = utilization_level;
+        }
+
+        if utilization_level != PressureLevel::Normal {
+            reasons.push(format!("memory_limit_utilization={:.2}%", utilization));
+        }
+    }
+
+    // CPU pressure from PSI.
+    let mut cpu_level = classify_psi(
+        snapshot.cpu_pressure.some_avg10,
+        snapshot.cpu_pressure.full_avg10,
+        5.0,
+        10.0,
+        20.0,
+    );
+
+    if cpu_level != PressureLevel::Normal {
+        reasons.push(format!(
+            "cpu_psi_some_avg10={:?}",
+            snapshot.cpu_pressure.some_avg10
+        ));
+    }
+
+    // CPU quota utilization is meaningful only when quota is limited.
+    if let Some(sample) = cpu_sample {
+        if let Some(utilization) = sample.quota_usage_percent {
+            let quota_level = if utilization >= 95.0 {
+                PressureLevel::Critical
+            } else if utilization >= 90.0 {
+                PressureLevel::High
+            } else if utilization >= 80.0 {
+                PressureLevel::Elevated
+            } else {
+                PressureLevel::Normal
+            };
+
+            if quota_level > cpu_level {
+                cpu_level = quota_level;
+            }
+
+            if quota_level != PressureLevel::Normal {
+                reasons.push(format!("cpu_quota_utilization={:.2}%", utilization));
+            }
+        }
+    }
+
+    let overall_level = memory_level.max(cpu_level);
+
+    HostPressureReport {
+        memory_level,
+        cpu_level,
+        overall_level,
+        memory_utilization_percent,
+        reasons,
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    #[test]
+    fn memory_psi_classifies_elevated_pressure() {
+        assert_eq!(
+            classify_psi(Some(2.0), Some(0.0), 1.0, 5.0, 10.0),
+            PressureLevel::Elevated
+        );
+    }
+
+    #[test]
+    fn memory_psi_classifies_high_pressure() {
+        assert_eq!(
+            classify_psi(Some(6.0), Some(0.0), 1.0, 5.0, 10.0),
+            PressureLevel::High
+        );
+    }
+
+    #[test]
+    fn memory_psi_classifies_critical_pressure() {
+        assert_eq!(
+            classify_psi(Some(12.0), Some(0.0), 1.0, 5.0, 10.0),
+            PressureLevel::Critical
+        );
+    }
+
+    #[test]
+    fn full_stall_is_classified_as_critical() {
+        assert_eq!(
+            classify_psi(Some(0.0), Some(2.5), 1.0, 5.0, 10.0),
+            PressureLevel::Critical
+        );
+    }
+
+    #[test]
+    fn missing_psi_is_normal() {
+        assert_eq!(
+            classify_psi(None, None, 1.0, 5.0, 10.0),
+            PressureLevel::Normal
+        );
+    }
 }
