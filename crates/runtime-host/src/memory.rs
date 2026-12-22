@@ -83,9 +83,7 @@ impl MemoryRecord {
     pub fn reclaimable_tail_shrink_target(&self) -> Option<usize> {
         let current_bytes = self.current_bytes();
 
-        if current_bytes <= self.minimum_bytes
-            || current_bytes % WASM_PAGE_SIZE != 0
-        {
+        if current_bytes <= self.minimum_bytes || current_bytes % WASM_PAGE_SIZE != 0 {
             return None;
         }
 
@@ -116,11 +114,9 @@ impl MemoryRecord {
         let safe_tail_start_bytes = tail_start_page * LINUX_PAGE_SIZE;
 
         // Shrinking must start at or after the first safe page.
-        let aligned_target_bytes =
-            safe_tail_start_bytes.div_ceil(WASM_PAGE_SIZE) * WASM_PAGE_SIZE;
+        let aligned_target_bytes = safe_tail_start_bytes.div_ceil(WASM_PAGE_SIZE) * WASM_PAGE_SIZE;
 
-        let minimum_bytes =
-            self.minimum_bytes.div_ceil(WASM_PAGE_SIZE) * WASM_PAGE_SIZE;
+        let minimum_bytes = self.minimum_bytes.div_ceil(WASM_PAGE_SIZE) * WASM_PAGE_SIZE;
 
         let target_bytes = aligned_target_bytes.max(minimum_bytes);
 
@@ -132,9 +128,7 @@ impl MemoryRecord {
 
         let tail_is_safe = pages[first_page..current_page_count]
             .iter()
-            .all(|state| {
-                matches!(state, PageState::Reclaimable | PageState::Reclaimed)
-            });
+            .all(|state| matches!(state, PageState::Reclaimable | PageState::Reclaimed));
 
         if !tail_is_safe {
             return None;

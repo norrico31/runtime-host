@@ -2,6 +2,7 @@ mod artifact;
 mod config;
 mod diagnosis;
 mod gateway;
+mod host_resources;
 mod instance;
 mod memory;
 mod network;
