@@ -143,6 +143,13 @@ fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSl
     let (requests_completed, requests_failed, fuel_exhaustions) = slot.request_counters();
     let (failed_delta, fuel_exhaustions_delta) = slot.take_request_counter_deltas();
 
+    // Keep historical failure detection separate from the per-sample delta.
+    // The delta is consumed by this observer and becomes zero on later samples;
+    // the cumulative counters preserve evidence that this instance has failed.
+    let instance_failure_detected = requests_failed > 0;
+    let instance_cpu_failure_detected = fuel_exhaustions > 0;
+    let instance_cpu_failure_since_previous_sample = fuel_exhaustions_delta > 0;
+
     let psi = read_cgroup_psi_sample();
     let host_memory_level = pressure_level(
         psi.memory_some_avg10,
@@ -183,10 +190,16 @@ fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSl
     if queue_util >= 70.0 {
         reasons.push("instance_queue_utilization_elevated");
     }
+    if instance_failure_detected {
+        reasons.push("instance_request_failure_observed");
+    }
     if failed_delta > 0 {
         reasons.push("instance_failed_requests_since_previous_sample");
     }
-    if fuel_exhaustions_delta > 0 {
+    if instance_cpu_failure_detected {
+        reasons.push("instance_cpu_fuel_exhaustion_observed");
+    }
+    if instance_cpu_failure_since_previous_sample {
         reasons.push("instance_cpu_fuel_exhaustion_since_previous_sample");
     }
     if host_memory_active {
@@ -203,6 +216,9 @@ fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSl
         None,
         json!({
             "instance_health": if slot.is_healthy() { "healthy" } else { "unhealthy" },
+            "instance_failure_detected": instance_failure_detected,
+            "instance_cpu_failure_detected": instance_cpu_failure_detected,
+            "instance_cpu_failure_since_previous_sample": instance_cpu_failure_since_previous_sample,
             "instance_pressure_level": instance_pressure,
             "current_linear_memory_bytes": current_memory_bytes,
             "configured_memory_limit_bytes": memory.configured_limit_bytes,
@@ -225,7 +241,11 @@ fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSl
             "host_pressure_available": host_pressure_available,
             "host_correlated": host_correlated,
             "possible_memory_contributor": possible_memory_contributor,
+            // This field means a local signal coincides with host CPU pressure.
+            // A local fuel exhaustion alone is not evidence of host-wide pressure.
             "possible_cpu_contributor": possible_cpu_contributor,
+            "host_cpu_pressure_correlated_with_instance": host_cpu_active
+                && instance_cpu_failure_since_previous_sample,
             "correlation_is_heuristic_not_causal_proof": true,
             "reasons": reasons
         }),
