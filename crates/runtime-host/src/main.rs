@@ -57,6 +57,181 @@ fn classify_runtime_error(err: &wasmtime::Error) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CgroupPsiSample {
+    memory_some_avg10: Option<f64>,
+    memory_full_avg10: Option<f64>,
+    cpu_some_avg10: Option<f64>,
+    cpu_full_avg10: Option<f64>,
+}
+
+fn current_cgroup_directory() -> Option<std::path::PathBuf> {
+    let contents = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = contents.lines().find_map(|line| {
+        let (hierarchy, path) = line.split_once("::")?;
+        (hierarchy == "0").then_some(path)
+    })?;
+    Some(std::path::PathBuf::from("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
+}
+
+fn parse_psi_avg10(contents: &str, category: &str) -> Option<f64> {
+    let line = contents
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(category))?;
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix("avg10=")?.parse::<f64>().ok())
+}
+
+fn read_cgroup_psi_sample() -> CgroupPsiSample {
+    let directory = current_cgroup_directory();
+    let read_avg = |file: &str, category: &str| -> Option<f64> {
+        let path = directory.as_ref()?.join(file);
+        let contents = std::fs::read_to_string(path).ok()?;
+        parse_psi_avg10(&contents, category)
+    };
+
+    CgroupPsiSample {
+        memory_some_avg10: read_avg("memory.pressure", "some"),
+        memory_full_avg10: read_avg("memory.pressure", "full"),
+        cpu_some_avg10: read_avg("cpu.pressure", "some"),
+        cpu_full_avg10: read_avg("cpu.pressure", "full"),
+    }
+}
+
+fn pressure_level(
+    some_avg10: Option<f64>,
+    full_avg10: Option<f64>,
+    thresholds: (f64, f64, f64),
+) -> &'static str {
+    let (elevated, high, critical) = thresholds;
+    let Some(some) = some_avg10 else {
+        return "unavailable";
+    };
+    let full = full_avg10.unwrap_or(0.0);
+
+    if some >= critical || full >= 2.0 {
+        "critical"
+    } else if some >= high || full >= 0.5 {
+        "high"
+    } else if some >= elevated || full > 0.0 {
+        "elevated"
+    } else {
+        "normal"
+    }
+}
+
+/// Emit a read-only correlation snapshot for one instance.
+/// Host PSI is sampled from the runtime-host's own cgroup; it is not
+/// per-instance accounting and must not be interpreted as proof of causality.
+fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSlot) {
+    let memory = slot.memory_metrics.snapshot();
+    let current_memory_bytes = slot.current_linear_memory_bytes() as u64;
+    let memory_utilization_percent = if memory.configured_limit_bytes > 0 {
+        Some(current_memory_bytes as f64 / memory.configured_limit_bytes as f64 * 100.0)
+    } else {
+        None
+    };
+
+    let queue_capacity = slot.queue_capacity();
+    let queue_depth = slot.queue_depth();
+    let queue_utilization_percent = if queue_capacity > 0 {
+        Some(queue_depth as f64 / queue_capacity as f64 * 100.0)
+    } else {
+        None
+    };
+
+    let (requests_completed, requests_failed, fuel_exhaustions) = slot.request_counters();
+    let (failed_delta, fuel_exhaustions_delta) = slot.take_request_counter_deltas();
+
+    let psi = read_cgroup_psi_sample();
+    let host_memory_level = pressure_level(
+        psi.memory_some_avg10,
+        psi.memory_full_avg10,
+        (1.0, 5.0, 10.0),
+    );
+    let host_cpu_level = pressure_level(psi.cpu_some_avg10, psi.cpu_full_avg10, (5.0, 10.0, 20.0));
+
+    let memory_util = memory_utilization_percent.unwrap_or(0.0);
+    let queue_util = queue_utilization_percent.unwrap_or(0.0);
+
+    let instance_pressure = if memory_util >= 95.0 || queue_util >= 95.0 {
+        "critical"
+    } else if memory_util >= 90.0 || queue_util >= 85.0 || fuel_exhaustions_delta > 0 {
+        "high"
+    } else if memory_util >= 80.0 || queue_util >= 70.0 || failed_delta > 0 {
+        "elevated"
+    } else {
+        "normal"
+    };
+
+    let host_memory_active = matches!(host_memory_level, "elevated" | "high" | "critical");
+    let host_cpu_active = matches!(host_cpu_level, "elevated" | "high" | "critical");
+
+    let possible_memory_contributor = host_memory_active && memory_util >= 80.0;
+    let possible_cpu_contributor =
+        host_cpu_active && (queue_util >= 70.0 || fuel_exhaustions_delta > 0);
+
+    let host_pressure_available = psi.memory_some_avg10.is_some() || psi.cpu_some_avg10.is_some();
+    let host_correlated = host_pressure_available
+        && instance_pressure != "normal"
+        && (host_memory_active || host_cpu_active);
+
+    let mut reasons = Vec::new();
+    if memory_util >= 80.0 {
+        reasons.push("instance_memory_utilization_elevated");
+    }
+    if queue_util >= 70.0 {
+        reasons.push("instance_queue_utilization_elevated");
+    }
+    if failed_delta > 0 {
+        reasons.push("instance_failed_requests_since_previous_sample");
+    }
+    if fuel_exhaustions_delta > 0 {
+        reasons.push("instance_cpu_fuel_exhaustion_since_previous_sample");
+    }
+    if host_memory_active {
+        reasons.push("host_cgroup_memory_pressure");
+    }
+    if host_cpu_active {
+        reasons.push("host_cgroup_cpu_pressure");
+    }
+
+    server.telemetry.record(
+        "resource.instance_host_correlation",
+        &server.component,
+        Some(&slot.id),
+        None,
+        json!({
+            "instance_health": if slot.is_healthy() { "healthy" } else { "unhealthy" },
+            "instance_pressure_level": instance_pressure,
+            "current_linear_memory_bytes": current_memory_bytes,
+            "configured_memory_limit_bytes": memory.configured_limit_bytes,
+            "peak_linear_memory_bytes": memory.peak_linear_memory_bytes,
+            "memory_utilization_percent": memory_utilization_percent,
+            "queue_depth": queue_depth,
+            "queue_capacity": queue_capacity,
+            "queue_utilization_percent": queue_utilization_percent,
+            "requests_completed_total": requests_completed,
+            "requests_failed_total": requests_failed,
+            "fuel_exhaustions_total": fuel_exhaustions,
+            "failed_requests_since_previous_sample": failed_delta,
+            "fuel_exhaustions_since_previous_sample": fuel_exhaustions_delta,
+            "host_memory_pressure_level": host_memory_level,
+            "host_cpu_pressure_level": host_cpu_level,
+            "host_memory_psi_some_avg10": psi.memory_some_avg10,
+            "host_memory_psi_full_avg10": psi.memory_full_avg10,
+            "host_cpu_psi_some_avg10": psi.cpu_some_avg10,
+            "host_cpu_psi_full_avg10": psi.cpu_full_avg10,
+            "host_pressure_available": host_pressure_available,
+            "host_correlated": host_correlated,
+            "possible_memory_contributor": possible_memory_contributor,
+            "possible_cpu_contributor": possible_cpu_contributor,
+            "correlation_is_heuristic_not_causal_proof": true,
+            "reasons": reasons
+        }),
+    );
+}
+
 fn service_unavailable(message: &'static str) -> HostResponse {
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -221,6 +396,10 @@ impl Server {
                         Ok(None) => break,
 
                         Err(_) => {
+                            // Sample this instance even while it is idle so Layer 1
+                            // retains host/instance observations between requests.
+                            record_instance_host_correlation(&server, &slot);
+
                             let idle_duration = last_activity.elapsed();
 
                             if idle_duration >= MEMORY_SHRINK_IDLE_THRESHOLD
@@ -401,6 +580,8 @@ impl Server {
                         )
                         .await
                         .map_err(|error| error.to_string());
+
+                    record_instance_host_correlation(&server, &slot);
 
                     // The guest request has finished. Reclaim pages explicitly
                     // marked reclaimable by the guest before processing the next job.
@@ -926,6 +1107,11 @@ impl Server {
                 let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
 
                 let status = response.status().as_u16();
+                if status >= 500 {
+                    slot.record_request_failed(false);
+                } else {
+                    slot.record_request_completed();
+                }
                 let duration_us = started.elapsed().as_micros();
 
                 println!(
@@ -963,6 +1149,7 @@ impl Server {
 
             Ok(Err(err)) => {
                 let event_type = classify_runtime_error(&err);
+                slot.record_request_failed(event_type == "resource.cpu.fuel_exhausted");
                 let message = err.to_string();
 
                 diagnosis::DiagnosisEngine::new().diagnose_and_record(
@@ -1024,6 +1211,7 @@ impl Server {
 
             Err(_) => {
                 abort_handle.abort();
+                slot.record_request_failed(false);
                 slot.mark_unhealthy();
 
                 let duration_us = started.elapsed().as_micros();
@@ -1327,6 +1515,8 @@ async fn main() -> Result<()> {
         service_registry.len()
     );
 
+    // Host-level observer remains active. Per-instance correlation samples
+    // are emitted by each instance worker via record_instance_host_correlation.
     host_resources::spawn_periodic_observer(std::time::Duration::from_secs(1));
 
     // PHASE 5: DEFAULT GATEWAY

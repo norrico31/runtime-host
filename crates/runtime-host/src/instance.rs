@@ -807,6 +807,14 @@ pub struct InstanceSlot {
 
     healthy: AtomicBool,
 
+    // Per-instance counters used by Layer 1 resource correlation.
+    // These are deliberately separate from Server-level workload counters.
+    requests_completed: AtomicU64,
+    requests_failed: AtomicU64,
+    fuel_exhaustions: AtomicU64,
+    last_observed_requests_failed: AtomicU64,
+    last_observed_fuel_exhaustions: AtomicU64,
+
     request_tx: mpsc::Sender<RequestJob>,
     request_rx: Mutex<Option<mpsc::Receiver<RequestJob>>>,
 }
@@ -822,6 +830,55 @@ impl InstanceSlot {
 
     pub fn mark_healthy(&self) {
         self.healthy.store(true, Ordering::Release);
+    }
+
+    /// Record a successfully handled request for this instance.
+    pub fn record_request_completed(&self) {
+        self.requests_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a failed request and, when applicable, a CPU fuel exhaustion.
+    pub fn record_request_failed(&self, fuel_exhausted: bool) {
+        self.requests_failed.fetch_add(1, Ordering::Relaxed);
+        if fuel_exhausted {
+            self.fuel_exhaustions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Snapshot monotonic per-instance counters.
+    pub fn request_counters(&self) -> (u64, u64, u64) {
+        (
+            self.requests_completed.load(Ordering::Relaxed),
+            self.requests_failed.load(Ordering::Relaxed),
+            self.fuel_exhaustions.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Return failures and fuel exhaustions observed since the previous
+    /// correlation sample. This prevents old failures from keeping pressure
+    /// elevated forever.
+    pub fn take_request_counter_deltas(&self) -> (u64, u64) {
+        let failed = self.requests_failed.load(Ordering::Relaxed);
+        let fuel = self.fuel_exhaustions.load(Ordering::Relaxed);
+
+        let previous_failed = self
+            .last_observed_requests_failed
+            .swap(failed, Ordering::Relaxed);
+        let previous_fuel = self
+            .last_observed_fuel_exhaustions
+            .swap(fuel, Ordering::Relaxed);
+
+        (
+            failed.saturating_sub(previous_failed),
+            fuel.saturating_sub(previous_fuel),
+        )
+    }
+
+    /// Current queue occupancy, derived from the bounded sender capacity.
+    pub fn queue_depth(&self) -> usize {
+        self.request_tx
+            .max_capacity()
+            .saturating_sub(self.request_tx.capacity())
     }
 
     /// Non-blocking admission. Returns the job if the queue is full or closed.
@@ -1170,6 +1227,11 @@ impl InstancePool {
                 memory_metrics,
                 memory_records: slot_memory_records,
                 healthy: AtomicBool::new(true),
+                requests_completed: AtomicU64::new(0),
+                requests_failed: AtomicU64::new(0),
+                fuel_exhaustions: AtomicU64::new(0),
+                last_observed_requests_failed: AtomicU64::new(0),
+                last_observed_fuel_exhaustions: AtomicU64::new(0),
                 request_tx,
                 request_rx: Mutex::new(Some(request_rx)),
             }));
