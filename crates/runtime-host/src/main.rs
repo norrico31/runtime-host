@@ -125,6 +125,13 @@ fn pressure_level(
 /// per-instance accounting and must not be interpreted as proof of causality.
 fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSlot) {
     let memory = slot.memory_metrics.snapshot();
+    let fuel = slot.fuel_metrics.snapshot();
+    let fuel_utilization_percent = if fuel.last_execution_budget > 0 {
+        fuel.last_consumed as f64 / fuel.last_execution_budget as f64 * 100.0
+    } else {
+        0.0
+    };
+    let fuel_trend_active = fuel.rising_samples >= 2;
     let current_memory_bytes = slot.current_linear_memory_bytes() as u64;
     let memory_utilization_percent = if memory.configured_limit_bytes > 0 {
         Some(current_memory_bytes as f64 / memory.configured_limit_bytes as f64 * 100.0)
@@ -161,22 +168,35 @@ fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSl
     let memory_util = memory_utilization_percent.unwrap_or(0.0);
     let queue_util = queue_utilization_percent.unwrap_or(0.0);
 
-    let instance_pressure = if memory_util >= 95.0 || queue_util >= 95.0 {
-        "critical"
-    } else if memory_util >= 90.0 || queue_util >= 85.0 || fuel_exhaustions_delta > 0 {
-        "high"
-    } else if memory_util >= 80.0 || queue_util >= 70.0 || failed_delta > 0 {
-        "elevated"
-    } else {
-        "normal"
-    };
+    let instance_pressure =
+        if memory_util >= 95.0 || queue_util >= 95.0 || fuel_utilization_percent >= 95.0 {
+            "critical"
+        } else if memory_util >= 90.0
+            || queue_util >= 85.0
+            || fuel_utilization_percent >= 70.0
+            || fuel_trend_active
+            || fuel_exhaustions_delta > 0
+        {
+            "high"
+        } else if memory_util >= 80.0
+            || queue_util >= 70.0
+            || fuel_utilization_percent >= 50.0
+            || failed_delta > 0
+        {
+            "elevated"
+        } else {
+            "normal"
+        };
 
     let host_memory_active = matches!(host_memory_level, "elevated" | "high" | "critical");
     let host_cpu_active = matches!(host_cpu_level, "elevated" | "high" | "critical");
 
     let possible_memory_contributor = host_memory_active && memory_util >= 80.0;
-    let possible_cpu_contributor =
-        host_cpu_active && (queue_util >= 70.0 || fuel_exhaustions_delta > 0);
+    let possible_cpu_contributor = host_cpu_active
+        && (queue_util >= 70.0
+            || fuel_utilization_percent >= 70.0
+            || fuel_trend_active
+            || fuel_exhaustions_delta > 0);
 
     let host_pressure_available = psi.memory_some_avg10.is_some() || psi.cpu_some_avg10.is_some();
     let host_correlated = host_pressure_available
@@ -201,6 +221,12 @@ fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSl
     }
     if instance_cpu_failure_since_previous_sample {
         reasons.push("instance_cpu_fuel_exhaustion_since_previous_sample");
+    }
+    if fuel_trend_active {
+        reasons.push("instance_fuel_consumption_rising");
+    }
+    if fuel_utilization_percent >= 70.0 {
+        reasons.push("instance_fuel_budget_utilization_high");
     }
     if host_memory_active {
         reasons.push("host_cgroup_memory_pressure");
@@ -230,6 +256,16 @@ fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSl
             "requests_completed_total": requests_completed,
             "requests_failed_total": requests_failed,
             "fuel_exhaustions_total": fuel_exhaustions,
+            "configured_fuel_budget": fuel.configured_budget,
+            "last_execution_fuel_budget": fuel.last_execution_budget,
+            "last_request_fuel_consumed": fuel.last_consumed,
+            "ewma_fuel_consumed": fuel.ewma_consumed,
+            "fuel_observation_samples": fuel.samples,
+            "fuel_rising_samples": fuel.rising_samples,
+            "fuel_reconfigurations_total": fuel.reconfigurations,
+            "fuel_exhaustions_observed": fuel.exhaustions,
+            "fuel_utilization_percent": fuel_utilization_percent,
+            "fuel_trend_active": fuel_trend_active,
             "failed_requests_since_previous_sample": failed_delta,
             "fuel_exhaustions_since_previous_sample": fuel_exhaustions_delta,
             "host_memory_pressure_level": host_memory_level,
@@ -241,8 +277,6 @@ fn record_instance_host_correlation(server: &Server, slot: &instance::InstanceSl
             "host_pressure_available": host_pressure_available,
             "host_correlated": host_correlated,
             "possible_memory_contributor": possible_memory_contributor,
-            // This field means a local signal coincides with host CPU pressure.
-            // A local fuel exhaustion alone is not evidence of host-wide pressure.
             "possible_cpu_contributor": possible_cpu_contributor,
             "host_cpu_pressure_correlated_with_instance": host_cpu_active
                 && instance_cpu_failure_since_previous_sample,
@@ -280,7 +314,6 @@ impl Server {
     // It authenticates the request, selects an instance,
     // and inserts the request into that instance's bounded queue.
     // ------------------------------------------------------------
-
     async fn handle(
         &self,
         req: hyper::Request<Incoming>,
@@ -668,13 +701,13 @@ impl Server {
             });
         }
     }
+
     // ------------------------------------------------------------
     // REQUEST EXECUTION
     //
     // This contains the original WASM execution logic.
     // It is called only by the instance's queue worker.
     // ------------------------------------------------------------
-
     async fn process_request(
         &self,
         slot: Arc<instance::InstanceSlot>,
@@ -762,7 +795,11 @@ impl Server {
                 caller_instance: caller_instance.clone(),
             });
 
-        runtime.store.set_fuel(instance::WASM_FUEL_BUDGET)?;
+        // Fuel is a per-execution budget. The instance controller adjusts it
+        // between requests while preserving this Store and Component Instance.
+        slot.fuel_metrics.begin_request();
+        let fuel_budget = slot.fuel_metrics.current_budget();
+        runtime.store.set_fuel(fuel_budget)?;
 
         let incoming = runtime
             .store
@@ -780,6 +817,7 @@ impl Server {
 
         let memory_metrics = Arc::clone(&slot.memory_metrics);
         let memory_before = memory_metrics.snapshot();
+        let fuel_metrics = Arc::clone(&slot.fuel_metrics);
 
         let execution_slot = Arc::clone(&slot);
         let execution_telemetry = Arc::clone(&self.telemetry);
@@ -815,10 +853,107 @@ impl Server {
             let fuel_remaining = store.get_fuel().ok();
 
             let fuel_consumed = if execution_result.is_ok() {
-                fuel_remaining.map(|remaining| instance::WASM_FUEL_BUDGET.saturating_sub(remaining))
+                fuel_remaining.map(|remaining| fuel_budget.saturating_sub(remaining))
             } else {
                 None
             };
+
+            let fuel_exhausted = execution_result
+                .as_ref()
+                .err()
+                .map(|error| {
+                    matches!(
+                        error.downcast_ref::<wasmtime::Trap>(),
+                        Some(wasmtime::Trap::OutOfFuel)
+                    )
+                })
+                .unwrap_or(false);
+
+            let fuel_reconfiguration_verified =
+                execution_result.is_ok() && fuel_metrics.take_verification_pending();
+
+            let fuel_adjustment = if let Some(consumed) = fuel_consumed {
+                fuel_metrics.observe_success(consumed)
+            } else if fuel_exhausted {
+                fuel_metrics.recover_after_exhaustion()
+            } else {
+                None
+            };
+
+            if fuel_reconfiguration_verified {
+                execution_telemetry.record(
+                    "resource.cpu.fuel_reconfiguration_verified",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "verification": "successful_request_after_fuel_adjustment",
+                        "fuel_budget": fuel_budget,
+                        "fuel_consumed": fuel_consumed,
+                        "store_replaced": false,
+                        "component_replaced": false,
+                        "instance_replaced": false,
+                        "trace_id": &execution_trace_id,
+                        "span_id": &execution_span_id
+                    }),
+                );
+            }
+
+            if let Some(adjustment) = fuel_adjustment {
+                diagnosis::DiagnosisEngine::new().diagnose_and_record(
+                    &execution_telemetry,
+                    "resource.cpu.fuel_pressure_detected",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "diagnosis": adjustment.reason,
+                        "observed_fuel_consumed": adjustment.observed_consumed,
+                        "projected_fuel_consumed": adjustment.projected_consumed,
+                        "ewma_fuel_consumed": adjustment.ewma_consumed,
+                        "rising_samples": adjustment.rising_samples,
+                        "previous_budget": adjustment.previous_budget,
+                        "proposed_budget": adjustment.new_budget,
+                        "trace_id": &execution_trace_id,
+                        "span_id": &execution_span_id
+                    }),
+                );
+
+                execution_telemetry.record(
+                    "resource.cpu.fuel_reconfigured",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "reconfiguration_type": "per_instance_adaptive_fuel_budget",
+                        "reason": adjustment.reason,
+                        "previous_budget": adjustment.previous_budget,
+                        "new_budget": adjustment.new_budget,
+                        "observed_fuel_consumed": adjustment.observed_consumed,
+                        "projected_fuel_consumed": adjustment.projected_consumed,
+                        "ewma_fuel_consumed": adjustment.ewma_consumed,
+                        "rising_samples": adjustment.rising_samples,
+                        "reconfiguration_index": adjustment.reconfiguration_index,
+                        "maximum_reconfigurations": instance::MAX_FUEL_RECONFIGURATIONS,
+                        "maximum_fuel_budget": instance::MAX_ADAPTIVE_FUEL_BUDGET,
+                        "store_replaced": false,
+                        "component_replaced": false,
+                        "instance_replaced": false,
+                        "trace_id": &execution_trace_id,
+                        "span_id": &execution_span_id
+                    }),
+                );
+
+                println!(
+                    "Adaptive CPU fuel budget increased: instance={} {} -> {} fuel reason={}",
+                    execution_instance_id,
+                    adjustment.previous_budget,
+                    adjustment.new_budget,
+                    adjustment.reason
+                );
+            }
+
+            let fuel_after = fuel_metrics.snapshot();
 
             execution_telemetry.record(
                 "resource.execution.observed",
@@ -826,10 +961,16 @@ impl Server {
                 Some(&execution_instance_id),
                 Some(&execution_request_id),
                 json!({
-                    "fuel_budget": instance::WASM_FUEL_BUDGET,
+                    "fuel_budget": fuel_budget,
                     "fuel_remaining": fuel_remaining,
                     "fuel_consumed": fuel_consumed,
                     "fuel_measurement_reliable": execution_result.is_ok(),
+                    "configured_fuel_budget_after_request": fuel_after.configured_budget,
+                    "fuel_ewma_consumed": fuel_after.ewma_consumed,
+                    "fuel_observation_samples": fuel_after.samples,
+                    "fuel_rising_samples": fuel_after.rising_samples,
+                    "fuel_reconfigurations_total": fuel_after.reconfigurations,
+                    "fuel_exhaustions_total": fuel_after.exhaustions,
                     "execution_wall_duration_us": execution_wall_duration_us,
                     "trace_id": &execution_trace_id,
                     "span_id": &execution_span_id,
@@ -889,6 +1030,7 @@ impl Server {
                     memory_after.last_growth_new_limit_bytes / (1024 * 1024)
                 );
             }
+
             execution_telemetry.record(
                 "resource.memory.observed",
                 &execution_component,
@@ -1186,7 +1328,12 @@ impl Server {
                     }),
                 );
 
-                slot.mark_unhealthy();
+                let fuel_recovery_available = event_type == "resource.cpu.fuel_exhausted"
+                    && slot.fuel_metrics.recovery_after_exhaustion_available();
+
+                if !fuel_recovery_available {
+                    slot.mark_unhealthy();
+                }
 
                 self.telemetry.record(
                     event_type,
@@ -1195,7 +1342,13 @@ impl Server {
                     Some(&request_id),
                     json!({
                         "error": message,
-                        "instance_health": "unhealthy",
+                        "instance_health": if fuel_recovery_available { "healthy" } else { "unhealthy" },
+                        "fuel_recovery_available": fuel_recovery_available,
+                        "recovery_action": if fuel_recovery_available {
+                            "increased_fuel_budget_for_next_request"
+                        } else {
+                            "quarantine_instance"
+                        },
                         "trace_id": &trace_id,
                         "span_id": &span_id,
                         "parent_span_id": &parent_span_id,
@@ -1221,7 +1374,15 @@ impl Server {
                     }),
                 );
 
-                eprintln!("Instance {} marked unhealthy: {}", instance_id, message);
+                if fuel_recovery_available {
+                    eprintln!(
+                        "Instance {} remains healthy after fuel exhaustion; next request budget={}",
+                        instance_id,
+                        slot.fuel_metrics.current_budget()
+                    );
+                } else {
+                    eprintln!("Instance {} marked unhealthy: {}", instance_id, message);
+                }
 
                 Ok(Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1273,7 +1434,6 @@ impl Server {
 // ------------------------------------------------------------
 // HTTP LISTENER
 // ------------------------------------------------------------
-
 async fn serve_listener(listener: TcpListener, server: Arc<Server>) -> Result<()> {
     loop {
         let local_addr = listener.local_addr()?;
@@ -1312,10 +1472,6 @@ async fn serve_listener(listener: TcpListener, server: Arc<Server>) -> Result<()
         });
     }
 }
-
-// ------------------------------------------------------------
-// MAIN
-// ------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -1377,7 +1533,6 @@ async fn main() -> Result<()> {
     );
 
     // PHASE 2: COMPONENT LINKER PREFLIGHT
-
     let mut prepared_workloads = Vec::new();
 
     for workload in preflighted_workloads {
@@ -1447,7 +1602,6 @@ async fn main() -> Result<()> {
     );
 
     // PHASE 3: CREATE PERSISTENT INSTANCE POOLS
-
     let mut services = Vec::new();
 
     let mut service_registry = network::ServiceRegistry::new();
@@ -1564,7 +1718,6 @@ async fn main() -> Result<()> {
     };
 
     // PHASE 6: WASMTIME EPOCH TICKER
-
     let epoch_engine = engine.clone();
 
     tokio::spawn(async move {
@@ -1577,7 +1730,6 @@ async fn main() -> Result<()> {
     });
 
     // PHASE 7: START INTERNAL WORKLOAD LISTENERS
-
     for (workload_name, listener, server) in services {
         tokio::spawn(async move {
             if let Err(err) = serve_listener(listener, server).await {
@@ -1587,7 +1739,6 @@ async fn main() -> Result<()> {
     }
 
     // PHASE 8: START DEFAULT GATEWAY
-
     if let Some((gateway, listener)) = gateway_listener {
         tokio::spawn(async move {
             if let Err(err) = gateway::serve(gateway, listener).await {

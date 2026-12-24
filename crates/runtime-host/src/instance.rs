@@ -32,7 +32,218 @@ use crate::{network::ServiceRegistry, telemetry::Telemetry};
 pub const MAX_QUEUED_REQUESTS: usize = 10_000;
 
 pub const WASM_FUEL_BUDGET: u64 = 100_000_000;
+pub const MAX_ADAPTIVE_FUEL_BUDGET: u64 = 400_000_000;
+pub const MAX_FUEL_RECONFIGURATIONS: u64 = 2;
 pub const EPOCH_DEADLINE_TICKS: u8 = 40;
+
+/// Per-instance fuel controller. Fuel is reset before each request, so a
+/// reconfiguration changes the budget of subsequent executions without
+/// replacing the Store or Component Instance.
+#[derive(Debug, Clone, Copy)]
+pub struct FuelMetricsSnapshot {
+    pub configured_budget: u64,
+    pub last_execution_budget: u64,
+    pub last_consumed: u64,
+    pub ewma_consumed: u64,
+    pub samples: u64,
+    pub rising_samples: u64,
+    pub reconfigurations: u64,
+    pub exhaustions: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FuelAdjustment {
+    pub previous_budget: u64,
+    pub new_budget: u64,
+    pub reason: &'static str,
+    pub observed_consumed: u64,
+    pub projected_consumed: u64,
+    pub ewma_consumed: u64,
+    pub rising_samples: u64,
+    pub reconfiguration_index: u64,
+}
+
+pub struct FuelMetrics {
+    configured_budget: AtomicU64,
+    last_execution_budget: AtomicU64,
+    last_consumed: AtomicU64,
+    ewma_consumed: AtomicU64,
+    samples: AtomicU64,
+    rising_samples: AtomicU64,
+    reconfigurations: AtomicU64,
+    exhaustions: AtomicU64,
+    recovery_after_exhaustion: AtomicBool,
+    verification_pending: AtomicBool,
+}
+
+impl FuelMetrics {
+    pub fn new(initial_budget: u64) -> Self {
+        Self {
+            configured_budget: AtomicU64::new(initial_budget),
+            last_execution_budget: AtomicU64::new(initial_budget),
+            last_consumed: AtomicU64::new(0),
+            ewma_consumed: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
+            rising_samples: AtomicU64::new(0),
+            reconfigurations: AtomicU64::new(0),
+            exhaustions: AtomicU64::new(0),
+            recovery_after_exhaustion: AtomicBool::new(false),
+            verification_pending: AtomicBool::new(false),
+        }
+    }
+
+    pub fn current_budget(&self) -> u64 {
+        self.configured_budget.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> FuelMetricsSnapshot {
+        FuelMetricsSnapshot {
+            configured_budget: self.current_budget(),
+            last_execution_budget: self.last_execution_budget.load(Ordering::Relaxed),
+            last_consumed: self.last_consumed.load(Ordering::Relaxed),
+            ewma_consumed: self.ewma_consumed.load(Ordering::Relaxed),
+            samples: self.samples.load(Ordering::Relaxed),
+            rising_samples: self.rising_samples.load(Ordering::Relaxed),
+            reconfigurations: self.reconfigurations.load(Ordering::Relaxed),
+            exhaustions: self.exhaustions.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Clear the per-request emergency-recovery marker before a new call.
+    pub fn begin_request(&self) {
+        self.last_execution_budget
+            .store(self.current_budget(), Ordering::Release);
+        self.recovery_after_exhaustion
+            .store(false, Ordering::Release);
+    }
+
+    pub fn recovery_after_exhaustion_available(&self) -> bool {
+        self.recovery_after_exhaustion.load(Ordering::Acquire)
+    }
+
+    /// A successful request after an adjustment verifies that the new budget
+    /// can execute the workload without replacing the persistent instance.
+    pub fn take_verification_pending(&self) -> bool {
+        self.verification_pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Observe successful request fuel use and forecast the near-term trend.
+    /// Two consecutive increases plus a projected approach to 70% of the
+    /// current budget trigger an early increase; a single high-utilization
+    /// request can also trigger a protective increase.
+    pub fn observe_success(&self, consumed: u64) -> Option<FuelAdjustment> {
+        let previous = self.last_consumed.swap(consumed, Ordering::AcqRel);
+        let previous_ewma = self.ewma_consumed.load(Ordering::Relaxed);
+        let sample_count = self.samples.fetch_add(1, Ordering::Relaxed) + 1;
+
+        let ewma = if sample_count == 1 {
+            consumed
+        } else {
+            (((previous_ewma as u128) * 3 + consumed as u128) / 4).min(u64::MAX as u128) as u64
+        };
+        self.ewma_consumed.store(ewma, Ordering::Relaxed);
+
+        let is_rising = previous > 0 && (consumed as u128) * 100 >= (previous as u128) * 110;
+        let rising_samples = if is_rising {
+            self.rising_samples.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.rising_samples.store(0, Ordering::Relaxed);
+            0
+        };
+
+        let budget = self.current_budget();
+        let projected = if consumed > previous && previous > 0 {
+            (consumed as u128 + (consumed - previous) as u128 * 2).min(u64::MAX as u128) as u64
+        } else {
+            consumed
+        };
+
+        let rising_trend = sample_count >= 3
+            && rising_samples >= 2
+            && (projected as u128) * 100 >= (budget as u128) * 70;
+        let high_utilization = (consumed as u128) * 100 >= (budget as u128) * 70;
+
+        if rising_trend || high_utilization {
+            let reason = if rising_trend {
+                "rising_fuel_consumption_forecast"
+            } else {
+                "high_fuel_budget_utilization"
+            };
+            self.grow_budget(reason, consumed, projected, ewma, rising_samples)
+        } else {
+            None
+        }
+    }
+
+    /// A fuel trap is a fallback signal, not the primary detection mechanism.
+    /// If an adaptive step remains, increase the next request's budget and
+    /// leave the persistent instance available for another attempt.
+    pub fn recover_after_exhaustion(&self) -> Option<FuelAdjustment> {
+        self.exhaustions.fetch_add(1, Ordering::Relaxed);
+        let snapshot = self.snapshot();
+        let adjustment = self.grow_budget(
+            "fuel_exhaustion_emergency_reconfiguration",
+            snapshot.last_consumed,
+            snapshot.last_consumed,
+            snapshot.ewma_consumed,
+            snapshot.rising_samples,
+        );
+        self.recovery_after_exhaustion
+            .store(adjustment.is_some(), Ordering::Release);
+        adjustment
+    }
+
+    fn grow_budget(
+        &self,
+        reason: &'static str,
+        observed_consumed: u64,
+        projected_consumed: u64,
+        ewma_consumed: u64,
+        rising_samples: u64,
+    ) -> Option<FuelAdjustment> {
+        let previous_budget = self.current_budget();
+        let current_steps = self.reconfigurations.load(Ordering::Relaxed);
+        if current_steps >= MAX_FUEL_RECONFIGURATIONS || previous_budget >= MAX_ADAPTIVE_FUEL_BUDGET
+        {
+            return None;
+        }
+
+        let new_budget = previous_budget
+            .saturating_mul(2)
+            .min(MAX_ADAPTIVE_FUEL_BUDGET);
+        if new_budget <= previous_budget {
+            return None;
+        }
+
+        if self
+            .configured_budget
+            .compare_exchange(
+                previous_budget,
+                new_budget,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return None;
+        }
+
+        let reconfiguration_index = self.reconfigurations.fetch_add(1, Ordering::Relaxed) + 1;
+        self.rising_samples.store(0, Ordering::Relaxed);
+        self.verification_pending.store(true, Ordering::Release);
+
+        Some(FuelAdjustment {
+            previous_budget,
+            new_budget,
+            reason,
+            observed_consumed,
+            projected_consumed,
+            ewma_consumed,
+            rising_samples,
+            reconfiguration_index,
+        })
+    }
+}
 
 pub type QueuedResponse = Response<Full<Bytes>>;
 
@@ -804,6 +1015,7 @@ pub struct InstanceSlot {
     pub runtime: Arc<Mutex<RuntimeInstance>>,
     pub memory_metrics: Arc<MemoryMetrics>,
     pub memory_records: Vec<Arc<MemoryRecord>>,
+    pub fuel_metrics: Arc<FuelMetrics>,
 
     healthy: AtomicBool,
 
@@ -1125,6 +1337,7 @@ impl InstancePool {
             );
 
             let memory_metrics = Arc::new(MemoryMetrics::new(memory_limit_bytes));
+            let fuel_metrics = Arc::new(FuelMetrics::new(WASM_FUEL_BUDGET));
             let limits = MemoryLimiter::new(Arc::clone(&memory_metrics));
 
             let request_context = Arc::new(StdMutex::new(None));
@@ -1226,6 +1439,7 @@ impl InstancePool {
                 runtime: Arc::new(Mutex::new(runtime)),
                 memory_metrics,
                 memory_records: slot_memory_records,
+                fuel_metrics,
                 healthy: AtomicBool::new(true),
                 requests_completed: AtomicU64::new(0),
                 requests_failed: AtomicU64::new(0),
