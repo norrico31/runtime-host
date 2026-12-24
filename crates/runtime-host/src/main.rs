@@ -881,6 +881,11 @@ impl Server {
                 "unavailable"
             };
 
+            // Verify a reconfiguration from a PREVIOUS request.
+            // This request has already executed using `fuel_budget`.
+            let fuel_reconfiguration_verified =
+                execution_result.is_ok() && fuel_metrics.take_verification_pending();
+
             // Only successful executions are predictor samples.
             // A fuel trap is recorded separately and does not update the EWMA.
             let fuel_adjustment = if execution_result.is_ok() {
@@ -891,8 +896,6 @@ impl Server {
             } else {
                 None
             };
-
-            execution_slot.mark_unhealthy();
 
             if let Some(adjustment) = fuel_adjustment {
                 diagnosis::DiagnosisEngine::new().diagnose_and_record(
@@ -950,6 +953,30 @@ impl Server {
 
             let fuel_after = fuel_metrics.snapshot();
 
+            if fuel_reconfiguration_verified {
+                execution_telemetry.record(
+                    "resource.cpu.fuel_reconfiguration_verified",
+                    &execution_component,
+                    Some(&execution_instance_id),
+                    Some(&execution_request_id),
+                    json!({
+                        "verified_fuel_budget": fuel_budget,
+                        "fuel_consumed": fuel_consumed,
+                        "verification": "successful_execution_under_reconfigured_budget",
+                        "store_replaced": false,
+                        "component_replaced": false,
+                        "instance_replaced": false,
+                        "trace_id": &execution_trace_id,
+                        "span_id": &execution_span_id
+                    }),
+                );
+
+                println!(
+                    "Adaptive CPU fuel budget verified: instance={} budget={}",
+                    execution_instance_id, fuel_budget
+                );
+            }
+
             execution_telemetry.record(
                 "resource.execution.observed",
                 &execution_component,
@@ -961,6 +988,7 @@ impl Server {
                     "fuel_consumed": fuel_consumed,
                     "fuel_measurement_status": fuel_measurement_status,
                     "fuel_measurement_reliable": execution_result.is_ok(),
+                    "fuel_reconfiguration_verified": fuel_reconfiguration_verified,
                     "configured_fuel_budget_after_request": fuel_after.configured_budget,
                     "fuel_ewma_consumed": fuel_after.ewma_consumed,
                     "fuel_observation_samples": fuel_after.samples,
