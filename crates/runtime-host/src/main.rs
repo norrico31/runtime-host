@@ -873,16 +873,18 @@ impl Server {
 
             let fuel_measurement_status = if fuel_exhausted {
                 "budget_exhausted_lower_bound"
-            } else if execution_result.is_ok() {
-                "exact_remaining_fuel"
-            } else if fuel_consumed.is_some() {
-                "measured_before_other_trap"
+            } else if let Some(_) = fuel_remaining {
+                if execution_result.is_ok() {
+                    "exact_remaining_fuel"
+                } else {
+                    "measured_before_other_trap"
+                }
             } else {
                 "unavailable"
             };
 
-            // Verify a reconfiguration from a PREVIOUS request.
-            // This request has already executed using `fuel_budget`.
+            let fuel_measurement_reliable = execution_result.is_ok() && fuel_remaining.is_some();
+
             let fuel_reconfiguration_verified =
                 execution_result.is_ok() && fuel_metrics.take_verification_pending();
 
@@ -987,7 +989,7 @@ impl Server {
                     "fuel_remaining": fuel_remaining,
                     "fuel_consumed": fuel_consumed,
                     "fuel_measurement_status": fuel_measurement_status,
-                    "fuel_measurement_reliable": execution_result.is_ok(),
+                    "fuel_measurement_reliable": fuel_measurement_reliable,
                     "fuel_reconfiguration_verified": fuel_reconfiguration_verified,
                     "configured_fuel_budget_after_request": fuel_after.configured_budget,
                     "fuel_ewma_consumed": fuel_after.ewma_consumed,
