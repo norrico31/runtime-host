@@ -442,7 +442,7 @@ impl Server {
                         .await
                     {
                         Ok(Some(job)) => {
-                            last_activity = tokio::time::Instant::now();
+                            //last_activity = tokio::time::Instant::now();
                             job
                         }
 
@@ -852,12 +852,6 @@ impl Server {
 
             let fuel_remaining = store.get_fuel().ok();
 
-            let fuel_consumed = if execution_result.is_ok() {
-                fuel_remaining.map(|remaining| fuel_budget.saturating_sub(remaining))
-            } else {
-                None
-            };
-
             let fuel_exhausted = execution_result
                 .as_ref()
                 .err()
@@ -869,35 +863,36 @@ impl Server {
                 })
                 .unwrap_or(false);
 
-            let fuel_reconfiguration_verified =
-                execution_result.is_ok() && fuel_metrics.take_verification_pending();
+            // On OutOfFuel, the execution consumed at least its configured budget.
+            // This is a lower bound, not an exact measurement of work beyond the budget.
+            let fuel_consumed = match fuel_remaining {
+                Some(remaining) => Some(fuel_budget.saturating_sub(remaining)),
+                None if fuel_exhausted => Some(fuel_budget),
+                None => None,
+            };
 
-            let fuel_adjustment = if let Some(consumed) = fuel_consumed {
-                fuel_metrics.observe_success(consumed)
+            let fuel_measurement_status = if fuel_exhausted {
+                "budget_exhausted_lower_bound"
+            } else if execution_result.is_ok() {
+                "exact_remaining_fuel"
+            } else if fuel_consumed.is_some() {
+                "measured_before_other_trap"
+            } else {
+                "unavailable"
+            };
+
+            // Only successful executions are predictor samples.
+            // A fuel trap is recorded separately and does not update the EWMA.
+            let fuel_adjustment = if execution_result.is_ok() {
+                fuel_consumed.and_then(|consumed| fuel_metrics.observe_success(consumed))
             } else if fuel_exhausted {
-                fuel_metrics.recover_after_exhaustion()
+                fuel_metrics.record_exhaustion(fuel_consumed.unwrap_or(fuel_budget));
+                None
             } else {
                 None
             };
 
-            if fuel_reconfiguration_verified {
-                execution_telemetry.record(
-                    "resource.cpu.fuel_reconfiguration_verified",
-                    &execution_component,
-                    Some(&execution_instance_id),
-                    Some(&execution_request_id),
-                    json!({
-                        "verification": "successful_request_after_fuel_adjustment",
-                        "fuel_budget": fuel_budget,
-                        "fuel_consumed": fuel_consumed,
-                        "store_replaced": false,
-                        "component_replaced": false,
-                        "instance_replaced": false,
-                        "trace_id": &execution_trace_id,
-                        "span_id": &execution_span_id
-                    }),
-                );
-            }
+            execution_slot.mark_unhealthy();
 
             if let Some(adjustment) = fuel_adjustment {
                 diagnosis::DiagnosisEngine::new().diagnose_and_record(
@@ -964,6 +959,7 @@ impl Server {
                     "fuel_budget": fuel_budget,
                     "fuel_remaining": fuel_remaining,
                     "fuel_consumed": fuel_consumed,
+                    "fuel_measurement_status": fuel_measurement_status,
                     "fuel_measurement_reliable": execution_result.is_ok(),
                     "configured_fuel_budget_after_request": fuel_after.configured_budget,
                     "fuel_ewma_consumed": fuel_after.ewma_consumed,
@@ -1102,6 +1098,8 @@ impl Server {
                     json!({
                         "reason": "adaptive_memory_limit_exceeded",
                         "instance_health": "unhealthy",
+                        "fuel_recovery_available": false,
+                        "recovery_action": "quarantine_instance",
                         "configured_limit_bytes": memory_after.configured_limit_bytes,
                         "maximum_memory_bytes": instance::MAX_ADAPTIVE_MEMORY_BYTES,
                         "last_denied_current_bytes": memory_after.last_denied_current_bytes,
@@ -1328,12 +1326,26 @@ impl Server {
                     }),
                 );
 
-                let fuel_recovery_available = event_type == "resource.cpu.fuel_exhausted"
-                    && slot.fuel_metrics.recovery_after_exhaustion_available();
+                slot.mark_unhealthy();
 
-                if !fuel_recovery_available {
-                    slot.mark_unhealthy();
-                }
+                self.telemetry.record(
+                    "instance.quarantined",
+                    &self.component,
+                    Some(&instance_id),
+                    Some(&request_id),
+                    json!({
+                        "reason": event_type,
+                        "instance_health": "unhealthy",
+                        "fuel_budget": slot.fuel_metrics.current_budget(),
+                        "recovery_action": "quarantine_instance",
+                        "instance_replaced": false,
+                        "store_replaced": false,
+                        "component_replaced": false,
+                        "trace_id": &trace_id,
+                        "span_id": &span_id,
+                        "parent_span_id": &parent_span_id
+                    }),
+                );
 
                 self.telemetry.record(
                     event_type,
@@ -1342,13 +1354,9 @@ impl Server {
                     Some(&request_id),
                     json!({
                         "error": message,
-                        "instance_health": if fuel_recovery_available { "healthy" } else { "unhealthy" },
-                        "fuel_recovery_available": fuel_recovery_available,
-                        "recovery_action": if fuel_recovery_available {
-                            "increased_fuel_budget_for_next_request"
-                        } else {
-                            "quarantine_instance"
-                        },
+                        "instance_health": "unhealthy",
+                        "fuel_recovery_available": false,
+                        "recovery_action": "quarantine_instance",
                         "trace_id": &trace_id,
                         "span_id": &span_id,
                         "parent_span_id": &parent_span_id,
@@ -1356,7 +1364,6 @@ impl Server {
                         "caller_instance": &caller_instance
                     }),
                 );
-
                 self.telemetry.record(
                     "request.failed",
                     &self.component,
@@ -1374,15 +1381,10 @@ impl Server {
                     }),
                 );
 
-                if fuel_recovery_available {
-                    eprintln!(
-                        "Instance {} remains healthy after fuel exhaustion; next request budget={}",
-                        instance_id,
-                        slot.fuel_metrics.current_budget()
-                    );
-                } else {
-                    eprintln!("Instance {} marked unhealthy: {}", instance_id, message);
-                }
+                eprintln!(
+                    "Instance {} quarantined after runtime execution failure: {}",
+                    instance_id, message
+                );
 
                 Ok(Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1653,7 +1655,7 @@ async fn main() -> Result<()> {
             None,
             json!({
                 "host": "runtime-host",
-                "wasmtime_version": "50",
+                "wasmtime_version": "53.0.0-dev",
                 "artifact_path": artifact_path.display().to_string(),
                 "instance_count": pool.len(),
                 "listener_address": address.to_string(),

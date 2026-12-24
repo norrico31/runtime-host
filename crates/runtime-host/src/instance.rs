@@ -72,7 +72,6 @@ pub struct FuelMetrics {
     rising_samples: AtomicU64,
     reconfigurations: AtomicU64,
     exhaustions: AtomicU64,
-    recovery_after_exhaustion: AtomicBool,
     verification_pending: AtomicBool,
 }
 
@@ -87,7 +86,6 @@ impl FuelMetrics {
             rising_samples: AtomicU64::new(0),
             reconfigurations: AtomicU64::new(0),
             exhaustions: AtomicU64::new(0),
-            recovery_after_exhaustion: AtomicBool::new(false),
             verification_pending: AtomicBool::new(false),
         }
     }
@@ -109,16 +107,20 @@ impl FuelMetrics {
         }
     }
 
-    /// Clear the per-request emergency-recovery marker before a new call.
+    /// Record a fuel trap as a lower-bound observation.
+    /// This is not a successful sample and must not update the EWMA
+    /// or rising-consumption predictor.
+    pub fn record_exhaustion(&self, consumed_lower_bound: u64) {
+        self.exhaustions.fetch_add(1, Ordering::Relaxed);
+
+        self.last_consumed
+            .store(consumed_lower_bound, Ordering::Release);
+    }
+
+    /// Start a new execution with the currently configured per-request budget.
     pub fn begin_request(&self) {
         self.last_execution_budget
             .store(self.current_budget(), Ordering::Release);
-        self.recovery_after_exhaustion
-            .store(false, Ordering::Release);
-    }
-
-    pub fn recovery_after_exhaustion_available(&self) -> bool {
-        self.recovery_after_exhaustion.load(Ordering::Acquire)
     }
 
     /// A successful request after an adjustment verifies that the new budget
@@ -188,8 +190,6 @@ impl FuelMetrics {
             snapshot.ewma_consumed,
             snapshot.rising_samples,
         );
-        self.recovery_after_exhaustion
-            .store(adjustment.is_some(), Ordering::Release);
         adjustment
     }
 
