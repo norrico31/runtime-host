@@ -15,7 +15,7 @@ use serde_json::json;
 use bytes::Bytes;
 use http_body_util::Full;
 use std::net::SocketAddr;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 
 use wasmtime::component::ResourceTable;
 use wasmtime::{ResourceLimiter, Store};
@@ -1497,11 +1497,21 @@ async fn create_runtime_instance(
 pub struct InstancePool {
     pub slots: Vec<Arc<InstanceSlot>>,
     cursor: AtomicUsize,
+
+    // Retained dependencies for runtime recovery.
+    pre: Arc<ProxyPre<HostState>>,
+    workload_name: String,
+    telemetry: Arc<Telemetry>,
+    memory_registry: Arc<MemoryRegistry>,
+    memory_registration_lock: Arc<Mutex<()>>,
+
+    // Set after all services have been registered.
+    network_config: RwLock<Option<(Arc<ServiceRegistry>, Arc<String>)>>,
 }
 
 impl InstancePool {
     pub async fn create(
-        pre: &ProxyPre<HostState>,
+        pre: Arc<ProxyPre<HostState>>,
         workload_name: &str,
         instance_count: usize,
         memory_limit_bytes: u64,
@@ -1539,7 +1549,7 @@ impl InstancePool {
             let instance_memory_records = Arc::new(StdMutex::new(Vec::<Arc<MemoryRecord>>::new()));
 
             let runtime = create_runtime_instance(
-                pre,
+                &pre,
                 workload_name,
                 &instance_id,
                 Arc::clone(&telemetry),
@@ -1600,6 +1610,14 @@ impl InstancePool {
         Ok(Self {
             slots,
             cursor: AtomicUsize::new(0),
+
+            pre,
+            workload_name: workload_name.to_string(),
+            telemetry,
+            memory_registry,
+            memory_registration_lock,
+
+            network_config: RwLock::new(None),
         })
     }
 
@@ -1610,6 +1628,14 @@ impl InstancePool {
         registry: Arc<ServiceRegistry>,
         internal_token: Arc<String>,
     ) {
+        // Retain configuration for future replacement runtimes.
+        {
+            let mut config = self.network_config.write().await;
+
+            *config = Some((Arc::clone(&registry), Arc::clone(&internal_token)));
+        }
+
+        // Configure currently running instances.
         for slot in &self.slots {
             let mut runtime = slot.runtime.lock().await;
 
@@ -1619,7 +1645,6 @@ impl InstancePool {
                 .configure_network(Arc::clone(&registry), Arc::clone(&internal_token));
         }
     }
-
     /// Round-robin selection among healthy instances.
     pub fn select(&self) -> Option<Arc<InstanceSlot>> {
         if self.slots.is_empty() {

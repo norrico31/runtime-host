@@ -1645,7 +1645,7 @@ async fn main() -> Result<()> {
     for (workload_name, artifact_path, instance_count, memory_limit, pre) in prepared_workloads {
         let pool = Arc::new(
             InstancePool::create(
-                &pre,
+                Arc::new(pre),
                 &workload_name,
                 instance_count,
                 memory_limit,
