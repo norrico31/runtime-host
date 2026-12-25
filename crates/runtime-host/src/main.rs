@@ -1002,7 +1002,10 @@ impl Server {
                     "span_id": &execution_span_id,
                     "parent_span_id": &execution_parent_span_id,
                     "caller_service": &execution_caller_service,
-                    "caller_instance": &execution_caller_instance
+                    "caller_instance": &execution_caller_instance,
+                    "fuel_low_utilization_samples": fuel_after.low_utilization_samples,
+                    "fuel_scale_up_reconfigurations": fuel_after.scale_up_reconfigurations,
+                    "fuel_scale_down_reconfigurations": fuel_after.scale_down_reconfigurations,
                 }),
             );
 

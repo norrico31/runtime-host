@@ -49,6 +49,9 @@ pub struct FuelMetricsSnapshot {
     pub rising_samples: u64,
     pub reconfigurations: u64,
     pub exhaustions: u64,
+    pub low_utilization_samples: u64,
+    pub scale_up_reconfigurations: u64,
+    pub scale_down_reconfigurations: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +67,10 @@ pub struct FuelAdjustment {
 }
 
 pub struct FuelMetrics {
+    minimum_budget: u64,
+    low_utilization_samples: AtomicU64,
+    scale_up_reconfigurations: AtomicU64,
+    scale_down_reconfigurations: AtomicU64,
     configured_budget: AtomicU64,
     last_execution_budget: AtomicU64,
     last_consumed: AtomicU64,
@@ -87,6 +94,10 @@ impl FuelMetrics {
             reconfigurations: AtomicU64::new(0),
             exhaustions: AtomicU64::new(0),
             verification_pending: AtomicBool::new(false),
+            minimum_budget: initial_budget,
+            low_utilization_samples: AtomicU64::new(0),
+            scale_up_reconfigurations: AtomicU64::new(0),
+            scale_down_reconfigurations: AtomicU64::new(0),
         }
     }
 
@@ -104,6 +115,9 @@ impl FuelMetrics {
             rising_samples: self.rising_samples.load(Ordering::Relaxed),
             reconfigurations: self.reconfigurations.load(Ordering::Relaxed),
             exhaustions: self.exhaustions.load(Ordering::Relaxed),
+            low_utilization_samples: self.low_utilization_samples.load(Ordering::Relaxed),
+            scale_up_reconfigurations: self.scale_up_reconfigurations.load(Ordering::Relaxed),
+            scale_down_reconfigurations: self.scale_down_reconfigurations.load(Ordering::Relaxed),
         }
     }
 
@@ -136,6 +150,7 @@ impl FuelMetrics {
     pub fn observe_success(&self, consumed: u64) -> Option<FuelAdjustment> {
         let previous = self.last_consumed.swap(consumed, Ordering::AcqRel);
         let previous_ewma = self.ewma_consumed.load(Ordering::Relaxed);
+
         let sample_count = self.samples.fetch_add(1, Ordering::Relaxed) + 1;
 
         let ewma = if sample_count == 1 {
@@ -143,9 +158,13 @@ impl FuelMetrics {
         } else {
             (((previous_ewma as u128) * 3 + consumed as u128) / 4).min(u64::MAX as u128) as u64
         };
+
         self.ewma_consumed.store(ewma, Ordering::Relaxed);
 
+        let budget = self.current_budget();
+
         let is_rising = previous > 0 && (consumed as u128) * 100 >= (previous as u128) * 110;
+
         let rising_samples = if is_rising {
             self.rising_samples.fetch_add(1, Ordering::Relaxed) + 1
         } else {
@@ -153,28 +172,107 @@ impl FuelMetrics {
             0
         };
 
-        let budget = self.current_budget();
         let projected = if consumed > previous && previous > 0 {
             (consumed as u128 + (consumed - previous) as u128 * 2).min(u64::MAX as u128) as u64
         } else {
             consumed
         };
 
+        // Scale up: preserve existing predictive policy.
         let rising_trend = sample_count >= 3
             && rising_samples >= 2
             && (projected as u128) * 100 >= (budget as u128) * 70;
+
         let high_utilization = (consumed as u128) * 100 >= (budget as u128) * 70;
 
         if rising_trend || high_utilization {
+            self.low_utilization_samples.store(0, Ordering::Relaxed);
+
             let reason = if rising_trend {
                 "rising_fuel_consumption_forecast"
             } else {
                 "high_fuel_budget_utilization"
             };
-            self.grow_budget(reason, consumed, projected, ewma, rising_samples)
-        } else {
-            None
+
+            return self.grow_budget(reason, consumed, projected, ewma, rising_samples);
         }
+
+        // Scale down: require both a low sample and a sufficiently
+        // reduced EWMA to avoid reacting to one unusually light request.
+        let low_sample = (consumed as u128) * 100 <= (budget as u128) * 40;
+
+        let low_ewma = (ewma as u128) * 100 <= (budget as u128) * 60;
+
+        if low_sample && low_ewma {
+            let low_samples = self.low_utilization_samples.fetch_add(1, Ordering::Relaxed) + 1;
+
+            if low_samples >= 3 {
+                return self.reduce_budget(
+                    "sustained_low_fuel_utilization",
+                    consumed,
+                    ewma,
+                    rising_samples,
+                );
+            }
+        } else {
+            self.low_utilization_samples.store(0, Ordering::Relaxed);
+        }
+
+        None
+    }
+
+    fn reduce_budget(
+        &self,
+        reason: &'static str,
+        observed_consumed: u64,
+        ewma_consumed: u64,
+        rising_samples: u64,
+    ) -> Option<FuelAdjustment> {
+        let previous_budget = self.current_budget();
+
+        if previous_budget <= self.minimum_budget {
+            self.low_utilization_samples.store(0, Ordering::Relaxed);
+            return None;
+        }
+
+        let new_budget = (previous_budget / 2).max(self.minimum_budget);
+
+        if new_budget >= previous_budget {
+            return None;
+        }
+
+        if self
+            .configured_budget
+            .compare_exchange(
+                previous_budget,
+                new_budget,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return None;
+        }
+
+        let reconfiguration_index = self.reconfigurations.fetch_add(1, Ordering::Relaxed) + 1;
+
+        self.scale_down_reconfigurations
+            .fetch_add(1, Ordering::Relaxed);
+
+        self.low_utilization_samples.store(0, Ordering::Relaxed);
+        self.rising_samples.store(0, Ordering::Relaxed);
+        self.verification_pending.store(true, Ordering::Release);
+
+        Some(FuelAdjustment {
+            previous_budget,
+            new_budget,
+            reason,
+            observed_consumed,
+            projected_consumed: ewma_consumed,
+            ewma_consumed,
+            rising_samples,
+            reconfiguration_index,
+        })
     }
 
     /// A fuel trap is a fallback signal, not the primary detection mechanism.
@@ -202,7 +300,8 @@ impl FuelMetrics {
         rising_samples: u64,
     ) -> Option<FuelAdjustment> {
         let previous_budget = self.current_budget();
-        let current_steps = self.reconfigurations.load(Ordering::Relaxed);
+        let current_steps = self.scale_up_reconfigurations.load(Ordering::Relaxed);
+
         if current_steps >= MAX_FUEL_RECONFIGURATIONS || previous_budget >= MAX_ADAPTIVE_FUEL_BUDGET
         {
             return None;
@@ -228,7 +327,11 @@ impl FuelMetrics {
             return None;
         }
 
+        self.scale_up_reconfigurations
+            .fetch_add(1, Ordering::Relaxed);
+
         let reconfiguration_index = self.reconfigurations.fetch_add(1, Ordering::Relaxed) + 1;
+
         self.rising_samples.store(0, Ordering::Relaxed);
         self.verification_pending.store(true, Ordering::Release);
 
