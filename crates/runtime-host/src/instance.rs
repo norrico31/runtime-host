@@ -1117,7 +1117,7 @@ pub struct InstanceSlot {
     pub id: String,
     pub runtime: Arc<Mutex<RuntimeInstance>>,
     pub memory_metrics: Arc<MemoryMetrics>,
-    pub memory_records: Vec<Arc<MemoryRecord>>,
+    pub memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
     pub fuel_metrics: Arc<FuelMetrics>,
 
     healthy: AtomicBool,
@@ -1218,15 +1218,22 @@ impl InstanceSlot {
     ///
     /// Returns:
     /// (reclaimed_bytes, resident_bytes_before, resident_bytes_after)
-    pub async fn reclaim_reclaimable_memory(&self) -> Result<(usize, usize, usize), String> {
-        // Wait until the currently executing request has completed.
-        // Queued requests remain in the bounded channel.
+    pub async fn reclaim_reclaimable_memory(
+        &self,
+    ) -> Result<(usize, usize, usize), String> {
         let _runtime_guard = self.runtime.lock().await;
+
+        // Snapshot records while holding the collection mutex.
+        let records = self
+            .memory_records
+            .lock()
+            .map_err(|_| "memory records mutex poisoned".to_string())?
+            .clone();
 
         let mut total_reclaimed = 0usize;
         let mut resident_before = 0usize;
 
-        for record in &self.memory_records {
+        for record in &records {
             let resident = record
                 .resident_bytes()
                 .map_err(|error| format!("resident memory measurement failed: {error}"))?;
@@ -1234,19 +1241,21 @@ impl InstanceSlot {
             resident_before = resident_before
                 .checked_add(resident)
                 .ok_or_else(|| "resident memory counter overflow".to_string())?;
-        }
+            }
 
-        for record in &self.memory_records {
-            let reclaimed = unsafe { record.reclaim_reclaimable_pages()? };
+        for record in &records {
+            let reclaimed = unsafe {
+                record.reclaim_reclaimable_pages()?
+            };
 
             total_reclaimed = total_reclaimed
                 .checked_add(reclaimed)
                 .ok_or_else(|| "reclaimed memory counter overflow".to_string())?;
-        }
+            }
 
         let mut resident_after = 0usize;
 
-        for record in &self.memory_records {
+        for record in &records {
             let resident = record
                 .resident_bytes()
                 .map_err(|error| format!("resident memory measurement failed: {error}"))?;
@@ -1254,11 +1263,10 @@ impl InstanceSlot {
             resident_after = resident_after
                 .checked_add(resident)
                 .ok_or_else(|| "resident memory counter overflow".to_string())?;
-        }
+            }
 
         Ok((total_reclaimed, resident_before, resident_after))
     }
-
     /// Shrinks the single guest linear memory in place.
     ///
     /// The runtime mutex prevents guest execution while memory is
@@ -1271,10 +1279,16 @@ impl InstanceSlot {
         &self,
         new_size: usize,
     ) -> Result<(usize, usize, usize), String> {
-        if self.memory_records.len() != 1 {
+        let records = self
+            .memory_records
+            .lock()
+            .map_err(|_| "memory records lock poisoned".to_string())?
+            .clone();
+
+        if records.len() != 1 {
             return Err(format!(
-                "expected exactly one guest memory, found {}",
-                self.memory_records.len()
+                    "expected exactly one guest memory, found {}",
+                    records.len()
             ));
         }
 
@@ -1282,8 +1296,7 @@ impl InstanceSlot {
         // Queued requests remain buffered.
         let mut runtime = self.runtime.lock().await;
 
-        let record = &self.memory_records[0];
-
+        let record = &records[0];
         let base = record.base_address();
 
         if base == 0 {
@@ -1294,18 +1307,18 @@ impl InstanceSlot {
 
         if new_size >= current_size {
             return Err(format!(
-                "new size must be smaller than current size: current={} new={}",
-                current_size, new_size
+                    "new size must be smaller than current size: current={} new={}",
+                    current_size, new_size
             ));
         }
 
-        // Do not allow the host to shrink below the guest memory's declared minimum.
+        // Do not shrink below the guest memory's declared minimum.
         let minimum_size = record.minimum_bytes();
 
         if new_size < minimum_size {
             return Err(format!(
-                "new size is below declared memory minimum: minimum={} new={}",
-                minimum_size, new_size
+                    "new size is below declared memory minimum: minimum={} new={}",
+                    minimum_size, new_size
             ));
         }
 
@@ -1315,8 +1328,6 @@ impl InstanceSlot {
 
         let component_instance = runtime.component_instance;
 
-        // Wasmtime verifies that the component memory matches the expected
-        // base address and current size before performing the shrink.
         let matched = unsafe {
             component_instance.shrink_memory_matching(
                 &mut runtime.store,
@@ -1329,17 +1340,16 @@ impl InstanceSlot {
 
         if !matched {
             return Err(format!(
-                "no component runtime memory matched base=0x{base:x}, size={current_size}"
+                    "no component runtime memory matched base=0x{base:x}, size={current_size}"
             ));
         }
 
-        // Confirm that the host memory record reflects the new logical size.
         let actual_size = record.current_bytes();
 
         if actual_size != new_size {
             return Err(format!(
-                "memory shrink size mismatch: expected={} actual={}",
-                new_size, actual_size
+                    "memory shrink size mismatch: expected={} actual={}",
+                    new_size, actual_size
             ));
         }
 
@@ -1347,11 +1357,9 @@ impl InstanceSlot {
             .resident_bytes()
             .map_err(|error| format!("resident memory measurement failed: {error}"))?;
 
-        // Lower the adaptive growth ceiling only after Wasmtime confirms
-        // that the logical memory size has actually changed.
         if let Some((previous_limit, new_limit)) = self
             .memory_metrics
-            .reduce_limit_after_shrink(actual_size as u64)
+                .reduce_limit_after_shrink(actual_size as u64)
         {
             eprintln!(
                 "Adaptive memory limit reduced: {} MiB -> {} MiB; logical_memory={} MiB",
@@ -1361,20 +1369,20 @@ impl InstanceSlot {
             );
         }
 
-        // Clear the pending target only when the actual logical memory
-        // has reached or gone below the host-requested target.
         self.memory_metrics
             .complete_pending_shrink_if_reached(actual_size as u64);
 
         Ok((current_size - actual_size, resident_before, resident_after))
     }
+
     pub fn reclaimable_tail_shrink_target(&self) -> Option<usize> {
-        // This prototype currently supports exactly one linear memory.
-        if self.memory_records.len() != 1 {
+        let records = self.memory_records.lock().ok()?;
+
+        if records.len() != 1 {
             return None;
         }
 
-        self.memory_records[0].reclaimable_tail_shrink_target()
+        records[0].reclaimable_tail_shrink_target()
     }
 
     pub fn request_baseline_memory_shrink(&self) -> u64 {
@@ -1394,9 +1402,12 @@ impl InstanceSlot {
 
     pub fn current_linear_memory_bytes(&self) -> usize {
         self.memory_records
-            .first()
-            .map(|record| record.current_bytes())
-            .unwrap_or(0)
+            .lock()
+            .ok()
+            .and_then(|records| {
+                records.first().map(|record| record.current_bytes())
+            })
+        .unwrap_or(0)
     }
 }
 
@@ -1465,8 +1476,7 @@ impl InstancePool {
                     limits,
                     hooks,
                     request_context,
-                    memory_records: Arc::clone(&instance_memory_records),
-                },
+                    memory_records: Arc::clone(&instance_memory_records),                },
             );
 
             store.limiter(|state| &mut state.limits);
@@ -1541,7 +1551,7 @@ impl InstancePool {
                 id: instance_id,
                 runtime: Arc::new(Mutex::new(runtime)),
                 memory_metrics,
-                memory_records: slot_memory_records,
+                memory_records: Arc::clone(&instance_memory_records), 
                 fuel_metrics,
                 healthy: AtomicBool::new(true),
                 requests_completed: AtomicU64::new(0),
