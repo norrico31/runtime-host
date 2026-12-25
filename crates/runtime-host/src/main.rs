@@ -1640,6 +1640,7 @@ async fn main() -> Result<()> {
     let mut services = Vec::new();
 
     let mut service_registry = network::ServiceRegistry::new();
+    let memory_registration_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     for (workload_name, artifact_path, instance_count, memory_limit, pre) in prepared_workloads {
         let pool = Arc::new(
@@ -1650,6 +1651,7 @@ async fn main() -> Result<()> {
                 memory_limit,
                 Arc::clone(&telemetry),
                 Arc::clone(&memory_registry),
+                Arc::clone(&memory_registration_lock),
             )
             .await?,
         );

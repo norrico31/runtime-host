@@ -1419,6 +1419,7 @@ async fn create_runtime_instance(
     memory_metrics: Arc<MemoryMetrics>,
     fuel_metrics: Arc<FuelMetrics>,
     instance_memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
+    memory_registration_lock: Arc<Mutex<()>>,
 ) -> wasmtime::Result<RuntimeInstance> {
     let request_context = Arc::new(StdMutex::new(None));
 
@@ -1452,6 +1453,8 @@ async fn create_runtime_instance(
     store.set_fuel(fuel_metrics.current_budget())?;
 
     // Identify memory records created by this instantiation.
+    let _registration_guard = memory_registration_lock.lock().await;
+
     let records_before = memory_registry.records();
 
     let component_instance = pre.instance_pre().instantiate_async(&mut store).await?;
@@ -1504,6 +1507,7 @@ impl InstancePool {
         memory_limit_bytes: u64,
         telemetry: Arc<Telemetry>,
         memory_registry: Arc<MemoryRegistry>,
+        memory_registration_lock: Arc<Mutex<()>>,
     ) -> wasmtime::Result<Self> {
         let _memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
             wasmtime::Error::msg(format!(
@@ -1543,6 +1547,7 @@ impl InstancePool {
                 Arc::clone(&memory_metrics),
                 Arc::clone(&fuel_metrics),
                 Arc::clone(&instance_memory_records),
+                Arc::clone(&memory_registration_lock),
             )
             .await?;
 
