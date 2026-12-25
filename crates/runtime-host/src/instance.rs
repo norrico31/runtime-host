@@ -1218,9 +1218,7 @@ impl InstanceSlot {
     ///
     /// Returns:
     /// (reclaimed_bytes, resident_bytes_before, resident_bytes_after)
-    pub async fn reclaim_reclaimable_memory(
-        &self,
-    ) -> Result<(usize, usize, usize), String> {
+    pub async fn reclaim_reclaimable_memory(&self) -> Result<(usize, usize, usize), String> {
         let _runtime_guard = self.runtime.lock().await;
 
         // Snapshot records while holding the collection mutex.
@@ -1241,17 +1239,15 @@ impl InstanceSlot {
             resident_before = resident_before
                 .checked_add(resident)
                 .ok_or_else(|| "resident memory counter overflow".to_string())?;
-            }
+        }
 
         for record in &records {
-            let reclaimed = unsafe {
-                record.reclaim_reclaimable_pages()?
-            };
+            let reclaimed = unsafe { record.reclaim_reclaimable_pages()? };
 
             total_reclaimed = total_reclaimed
                 .checked_add(reclaimed)
                 .ok_or_else(|| "reclaimed memory counter overflow".to_string())?;
-            }
+        }
 
         let mut resident_after = 0usize;
 
@@ -1263,7 +1259,7 @@ impl InstanceSlot {
             resident_after = resident_after
                 .checked_add(resident)
                 .ok_or_else(|| "resident memory counter overflow".to_string())?;
-            }
+        }
 
         Ok((total_reclaimed, resident_before, resident_after))
     }
@@ -1287,8 +1283,8 @@ impl InstanceSlot {
 
         if records.len() != 1 {
             return Err(format!(
-                    "expected exactly one guest memory, found {}",
-                    records.len()
+                "expected exactly one guest memory, found {}",
+                records.len()
             ));
         }
 
@@ -1307,8 +1303,8 @@ impl InstanceSlot {
 
         if new_size >= current_size {
             return Err(format!(
-                    "new size must be smaller than current size: current={} new={}",
-                    current_size, new_size
+                "new size must be smaller than current size: current={} new={}",
+                current_size, new_size
             ));
         }
 
@@ -1317,8 +1313,8 @@ impl InstanceSlot {
 
         if new_size < minimum_size {
             return Err(format!(
-                    "new size is below declared memory minimum: minimum={} new={}",
-                    minimum_size, new_size
+                "new size is below declared memory minimum: minimum={} new={}",
+                minimum_size, new_size
             ));
         }
 
@@ -1340,7 +1336,7 @@ impl InstanceSlot {
 
         if !matched {
             return Err(format!(
-                    "no component runtime memory matched base=0x{base:x}, size={current_size}"
+                "no component runtime memory matched base=0x{base:x}, size={current_size}"
             ));
         }
 
@@ -1348,8 +1344,8 @@ impl InstanceSlot {
 
         if actual_size != new_size {
             return Err(format!(
-                    "memory shrink size mismatch: expected={} actual={}",
-                    new_size, actual_size
+                "memory shrink size mismatch: expected={} actual={}",
+                new_size, actual_size
             ));
         }
 
@@ -1359,7 +1355,7 @@ impl InstanceSlot {
 
         if let Some((previous_limit, new_limit)) = self
             .memory_metrics
-                .reduce_limit_after_shrink(actual_size as u64)
+            .reduce_limit_after_shrink(actual_size as u64)
         {
             eprintln!(
                 "Adaptive memory limit reduced: {} MiB -> {} MiB; logical_memory={} MiB",
@@ -1404,11 +1400,94 @@ impl InstanceSlot {
         self.memory_records
             .lock()
             .ok()
-            .and_then(|records| {
-                records.first().map(|record| record.current_bytes())
-            })
-        .unwrap_or(0)
+            .and_then(|records| records.first().map(|record| record.current_bytes()))
+            .unwrap_or(0)
     }
+}
+
+/// Create a fresh persistent Wasmtime runtime for one logical instance.
+///
+/// The caller supplies the host-managed metrics and shared memory-record
+/// collection so a replacement runtime can retain the logical instance's
+/// resource history while receiving fresh Wasmtime execution resources.
+async fn create_runtime_instance(
+    pre: &ProxyPre<HostState>,
+    workload_name: &str,
+    instance_id: &str,
+    telemetry: Arc<Telemetry>,
+    memory_registry: Arc<MemoryRegistry>,
+    memory_metrics: Arc<MemoryMetrics>,
+    fuel_metrics: Arc<FuelMetrics>,
+    instance_memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
+) -> wasmtime::Result<RuntimeInstance> {
+    let request_context = Arc::new(StdMutex::new(None));
+
+    let limits = MemoryLimiter::new(Arc::clone(&memory_metrics));
+
+    let hooks = RuntimeHttpHooks::new(
+        workload_name.to_string(),
+        instance_id.to_string(),
+        Arc::clone(&telemetry),
+        Arc::clone(&request_context),
+    );
+
+    let mut store = Store::new(
+        pre.engine(),
+        HostState {
+            table: ResourceTable::new(),
+            wasi: WasiCtx::builder().inherit_stdio().build(),
+            http: WasiHttpCtx::new(),
+            limits,
+            hooks,
+            request_context,
+            memory_records: Arc::clone(&instance_memory_records),
+        },
+    );
+
+    store.limiter(|state| &mut state.limits);
+
+    store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
+
+    // Preserve the logical instance's current adaptive fuel budget.
+    store.set_fuel(fuel_metrics.current_budget())?;
+
+    // Identify memory records created by this instantiation.
+    let records_before = memory_registry.records();
+
+    let component_instance = pre.instance_pre().instantiate_async(&mut store).await?;
+
+    let proxy = Proxy::new(&mut store, &component_instance)?;
+
+    let records_after = memory_registry.records();
+
+    let new_records: Vec<Arc<MemoryRecord>> = records_after
+        .into_iter()
+        .filter(|record| {
+            !records_before
+                .iter()
+                .any(|previous| Arc::ptr_eq(previous, record))
+        })
+        .collect();
+
+    {
+        let mut records = instance_memory_records
+            .lock()
+            .map_err(|_| wasmtime::Error::msg("memory records mutex poisoned"))?;
+
+        *records = new_records;
+
+        println!(
+            "[memory] instance={} registered_memories={}",
+            instance_id,
+            records.len()
+        );
+    }
+
+    Ok(RuntimeInstance {
+        store,
+        component_instance,
+        proxy,
+    })
 }
 
 /// A workload owns a pool of persistent instances.
@@ -1452,66 +1531,21 @@ impl InstancePool {
 
             let memory_metrics = Arc::new(MemoryMetrics::new(memory_limit_bytes));
             let fuel_metrics = Arc::new(FuelMetrics::new(WASM_FUEL_BUDGET));
-            let limits = MemoryLimiter::new(Arc::clone(&memory_metrics));
 
-            let request_context = Arc::new(StdMutex::new(None));
-
-            // Shared memory-record collection for this specific instance.
             let instance_memory_records = Arc::new(StdMutex::new(Vec::<Arc<MemoryRecord>>::new()));
 
-            let hooks = RuntimeHttpHooks::new(
-                workload_name.to_string(),
-                instance_id.clone(),
+            let runtime = create_runtime_instance(
+                pre,
+                workload_name,
+                &instance_id,
                 Arc::clone(&telemetry),
-                Arc::clone(&request_context),
-            );
+                Arc::clone(&memory_registry),
+                Arc::clone(&memory_metrics),
+                Arc::clone(&fuel_metrics),
+                Arc::clone(&instance_memory_records),
+            )
+            .await?;
 
-            // Create exactly one Store for this persistent instance.
-            let mut store = Store::new(
-                pre.engine(),
-                HostState {
-                    table: ResourceTable::new(),
-                    wasi: WasiCtx::builder().inherit_stdio().build(),
-                    http: WasiHttpCtx::new(),
-                    limits,
-                    hooks,
-                    request_context,
-                    memory_records: Arc::clone(&instance_memory_records),                },
-            );
-
-            store.limiter(|state| &mut state.limits);
-
-            store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
-            store.set_fuel(WASM_FUEL_BUDGET)?;
-
-            // Identify memory records created by this component instantiation.
-            let records_before = memory_registry.records();
-
-            let component_instance = pre.instance_pre().instantiate_async(&mut store).await?;
-
-            let proxy = Proxy::new(&mut store, &component_instance)?;
-
-            let records_after = memory_registry.records();
-
-            let new_records: Vec<Arc<MemoryRecord>> = records_after
-                .into_iter()
-                .filter(|record| {
-                    !records_before
-                        .iter()
-                        .any(|previous| Arc::ptr_eq(previous, record))
-                })
-                .collect();
-
-            // Publish the records through the shared HostState collection.
-            {
-                let mut records = instance_memory_records
-                    .lock()
-                    .expect("memory records mutex poisoned");
-
-                *records = new_records;
-            }
-
-            // Keep a separate snapshot in InstanceSlot for host-side reclamation.
             let slot_memory_records = instance_memory_records
                 .lock()
                 .expect("memory records mutex poisoned")
@@ -1539,19 +1573,13 @@ impl InstancePool {
                 }),
             );
 
-            let runtime = RuntimeInstance {
-                store,
-                component_instance,
-                proxy,
-            };
-
             let (request_tx, request_rx) = mpsc::channel::<RequestJob>(MAX_QUEUED_REQUESTS);
 
             slots.push(Arc::new(InstanceSlot {
                 id: instance_id,
                 runtime: Arc::new(Mutex::new(runtime)),
                 memory_metrics,
-                memory_records: Arc::clone(&instance_memory_records), 
+                memory_records: Arc::clone(&instance_memory_records),
                 fuel_metrics,
                 healthy: AtomicBool::new(true),
                 requests_completed: AtomicU64::new(0),
