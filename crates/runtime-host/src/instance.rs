@@ -1115,6 +1115,8 @@ pub struct RuntimeInstance {
 /// One persistent Wasmtime instance with its own bounded request queue.
 pub struct InstanceSlot {
     pub id: String,
+    generation: AtomicU64,
+    recovery_lock: Mutex<()>,
     pub runtime: Arc<Mutex<RuntimeInstance>>,
     pub memory_metrics: Arc<MemoryMetrics>,
     pub memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
@@ -1403,6 +1405,10 @@ impl InstanceSlot {
             .and_then(|records| records.first().map(|record| record.current_bytes()))
             .unwrap_or(0)
     }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
 }
 
 /// Create a fresh persistent Wasmtime runtime for one logical instance.
@@ -1608,6 +1614,8 @@ impl InstancePool {
                 last_observed_fuel_exhaustions: AtomicU64::new(0),
                 request_tx,
                 request_rx: Mutex::new(Some(request_rx)),
+                generation: AtomicU64::new(1),
+                recovery_lock: Mutex::new(()),
             }));
         }
 
@@ -1682,5 +1690,116 @@ impl InstancePool {
         &self,
     ) -> Option<(Arc<ServiceRegistry>, Arc<String>)> {
         self.network_config.read().await.clone()
+    }
+
+    pub async fn recover_slot(
+        &self,
+        slot: &Arc<InstanceSlot>,
+    ) -> wasmtime::Result<bool> {
+        // Prevent concurrent recovery attempts for the same instance.
+        let _recovery_guard = slot.recovery_lock.lock().await;
+
+        // Another recovery may already have restored this slot.
+        if slot.is_healthy() {
+            return Ok(true);
+        }
+
+        let previous_generation = slot.generation();
+
+        self.telemetry.record(
+            "service.recovery.started",
+            &self.workload_name,
+            Some(&slot.id),
+            None,
+            json!({
+                "previous_generation": previous_generation,
+                "recovery_strategy": "runtime_reinitialization",
+                "preserve_service_identity": true,
+                "preserve_request_queue": true
+            }),
+        );
+
+        let network_config = self.current_network_config().await;
+
+        let replacement = match create_runtime_instance(
+            &self.pre,
+            &self.workload_name,
+            &slot.id,
+            Arc::clone(&self.telemetry),
+            Arc::clone(&self.memory_registry),
+            Arc::clone(&slot.memory_metrics),
+            Arc::clone(&slot.fuel_metrics),
+            Arc::clone(&slot.memory_records),
+            Arc::clone(&self.memory_registration_lock),
+            network_config,
+        )
+            .await
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                self.telemetry.record(
+                    "service.recovery.failed",
+                    &self.workload_name,
+                    Some(&slot.id),
+                    None,
+                    json!({
+                        "previous_generation": previous_generation,
+                        "error": error.to_string(),
+                        "instance_health": "unhealthy"
+                    }),
+                );
+
+                return Err(error);
+            }
+        };
+
+        // Replace only the runtime resources; retain the logical slot.
+        {
+            let mut current_runtime = slot.runtime.lock().await;
+            *current_runtime = replacement;
+        }
+
+        let new_generation = slot.generation.fetch_add(
+            1,
+            Ordering::SeqCst,
+        ) + 1;
+
+        slot.mark_healthy();
+
+        self.telemetry.record(
+            "instance.generation.changed",
+            &self.workload_name,
+            Some(&slot.id),
+            None,
+            json!({
+                "previous_generation": previous_generation,
+                "new_generation": new_generation
+            }),
+        );
+
+        self.telemetry.record(
+            "service.recovery.completed",
+            &self.workload_name,
+            Some(&slot.id),
+            None,
+            json!({
+                "generation": new_generation,
+                "recovery_strategy": "runtime_reinitialization",
+                "instance_health": "healthy",
+                "store_replaced": true,
+                "component_replaced": true,
+                "logical_instance_preserved": true,
+                "request_queue_preserved": true
+            }),
+        );
+
+        println!(
+            "[recovery] workload={} instance={} generation={} status=healthy",
+            self.workload_name,
+            slot.id,
+            new_generation
+        );
+
+        Ok(true)
     }
 }
