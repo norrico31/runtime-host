@@ -43,19 +43,19 @@ impl ServiceRegistry {
         self.services.get(name)
     }
 
-    pub fn contains(&self, name: &str) -> bool {
-        self.services.contains_key(name)
-    }
+    //pub fn contains(&self, name: &str) -> bool {
+        //self.services.contains_key(name)
+    //}
 
     pub fn len(&self) -> usize {
         self.services.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.services.is_empty()
-    }
+    //pub fn is_empty(&self) -> bool {
+        //self.services.is_empty()
+    //}
 
-    pub fn service_names(&self) -> impl Iterator<Item = &String> {
-        self.services.keys()
-    }
+    //pub fn service_names(&self) -> impl Iterator<Item = &String> {
+        //self.services.keys()
+    //}
 }

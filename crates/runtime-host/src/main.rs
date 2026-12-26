@@ -636,66 +636,117 @@ impl Server {
 
                     record_instance_host_correlation(&server, &slot);
 
-                    // The guest request has finished. Reclaim pages explicitly
-                    // marked reclaimable by the guest before processing the next job.
-                    match slot.reclaim_reclaimable_memory().await {
-                        Ok((reclaimed_bytes, resident_before, resident_after))
-                            if reclaimed_bytes > 0 =>
-                        {
-                            let resident_reduction = resident_before.saturating_sub(resident_after);
+                    // Reclaim memory only while the current runtime is healthy.
+                    if slot.is_healthy() {
+                        match slot.reclaim_reclaimable_memory().await {
+                            Ok((reclaimed_bytes, resident_before, resident_after))
+                                if reclaimed_bytes > 0 =>
+                                {
+                                    let resident_reduction =
+                                        resident_before.saturating_sub(resident_after);
 
-                            server.telemetry.record(
-                                "resource.memory.pages_reclaimed",
-                                &server.component,
-                                Some(&slot.id),
-                                None,
-                                json!({
-                                    "reclaimed_bytes": reclaimed_bytes,
-                                    "reclaimed_mib":
+                                    server.telemetry.record(
+                                        "resource.memory.pages_reclaimed",
+                                        &server.component,
+                                        Some(&slot.id),
+                                        None,
+                                        json!({
+                                            "reclaimed_bytes": reclaimed_bytes,
+                                            "reclaimed_mib":
+                                                reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                                "resident_bytes_before": resident_before,
+                                                "resident_bytes_after": resident_after,
+                                                "resident_reduction_bytes": resident_reduction,
+                                                "resident_reduction_mib":
+                                                    resident_reduction as f64 / (1024.0 * 1024.0),
+                                                    "mechanism": "MADV_DONTNEED",
+                                                    "measurement": "mincore",
+                                                    "instance_replaced": false
+                                        }),
+                                    );
+
+                                    println!(
+                                        "Memory reclamation: instance={} reclaimed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
+                                        slot.id,
                                         reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                        "resident_bytes_before": resident_before,
-                                        "resident_bytes_after": resident_after,
-                                        "resident_reduction_bytes": resident_reduction,
-                                        "resident_reduction_mib":
-                                            resident_reduction as f64 / (1024.0 * 1024.0),
-                                            "mechanism": "MADV_DONTNEED",
-                                            "measurement": "mincore",
-                                            "instance_replaced": false
-                                }),
-                            );
+                                        resident_before as f64 / (1024.0 * 1024.0),
+                                        resident_after as f64 / (1024.0 * 1024.0),
+                                    );
+                                }
 
-                            println!(
-                                "Memory reclamation: instance={} reclaimed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
-                                slot.id,
-                                reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                resident_before as f64 / (1024.0 * 1024.0),
-                                resident_after as f64 / (1024.0 * 1024.0),
-                            );
-                        }
+                            Ok(_) => {}
 
-                        Ok(_) => {}
+                            Err(error) => {
+                                server.telemetry.record(
+                                    "resource.memory.reclaim_failed",
+                                    &server.component,
+                                    Some(&slot.id),
+                                    None,
+                                    json!({
+                                        "error": error
+                                    }),
+                                );
 
-                        Err(error) => {
-                            server.telemetry.record(
-                                "resource.memory.reclaim_failed",
-                                &server.component,
-                                Some(&slot.id),
-                                None,
-                                json!({
-                                    "error": error
-                                }),
-                            );
-
-                            eprintln!(
-                                "Memory reclamation failed: instance={} error={}",
-                                slot.id, error
-                            );
+                                eprintln!(
+                                    "Memory reclamation failed: instance={} error={}",
+                                    slot.id,
+                                    error
+                                );
+                                }
                         }
                     }
 
+                    // Return the original request result first.
+                    // Never replay a request that may have partially executed.
                     let _ = job.response_tx.send(response);
+
                     last_activity = tokio::time::Instant::now();
-                }
+
+                    // Recover before accepting another queued request.
+                    if !slot.is_healthy() {
+                        println!(
+                            "[recovery] instance={} unhealthy; starting autonomous recovery",
+                            slot.id
+                        );
+
+                        let mut retry_delay = std::time::Duration::from_secs(1);
+
+                        loop {
+                            match server.pool.recover_slot(&slot).await {
+                                Ok(true) => {
+                                    println!(
+                                        "[recovery] instance={} successfully recovered; resuming queue",
+                                        slot.id
+                                    );
+
+                                    last_activity = tokio::time::Instant::now();
+                                    break;
+                                }
+
+                                Ok(false) => {
+                                    eprintln!(
+                                        "[recovery] instance={} recovery did not restore health",
+                                        slot.id
+                                    );
+                                }
+
+                                Err(error) => {
+                                    eprintln!(
+                                        "[recovery] instance={} recovery failed: {}",
+                                        slot.id,
+                                        error
+                                    );
+                                }
+                            }
+
+                            tokio::time::sleep(retry_delay).await;
+
+                            retry_delay = std::cmp::min(
+                                retry_delay.saturating_mul(2),
+                                std::time::Duration::from_secs(30),
+                            );
+                        }
+                    }                }
 
                 eprintln!("Request queue worker stopped: {}", slot.id);
             });
