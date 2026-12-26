@@ -1420,6 +1420,7 @@ async fn create_runtime_instance(
     fuel_metrics: Arc<FuelMetrics>,
     instance_memory_records: Arc<StdMutex<Vec<Arc<MemoryRecord>>>>,
     memory_registration_lock: Arc<Mutex<()>>,
+    network_config: Option<(Arc<ServiceRegistry>, Arc<String>)>,
 ) -> wasmtime::Result<RuntimeInstance> {
     let request_context = Arc::new(StdMutex::new(None));
 
@@ -1432,23 +1433,25 @@ async fn create_runtime_instance(
         Arc::clone(&request_context),
     );
 
-    let mut store = Store::new(
-        pre.engine(),
-        HostState {
-            table: ResourceTable::new(),
-            wasi: WasiCtx::builder().inherit_stdio().build(),
-            http: WasiHttpCtx::new(),
-            limits,
-            hooks,
-            request_context,
-            memory_records: Arc::clone(&instance_memory_records),
-        },
-    );
+    let mut host_state = HostState {
+        table: ResourceTable::new(),
+        wasi: WasiCtx::builder().inherit_stdio().build(),
+        http: WasiHttpCtx::new(),
+        limits,
+        hooks,
+        request_context,
+        memory_records: Arc::clone(&instance_memory_records),
+    };
+
+    // Restore network configuration when creating a replacement runtime.
+    if let Some((registry, internal_token)) = network_config {
+        host_state.configure_network(registry, internal_token);
+    }
+
+    let mut store = Store::new(pre.engine(), host_state);
 
     store.limiter(|state| &mut state.limits);
-
     store.set_epoch_deadline(EPOCH_DEADLINE_TICKS as u64);
-
     // Preserve the logical instance's current adaptive fuel budget.
     store.set_fuel(fuel_metrics.current_budget())?;
 
@@ -1558,8 +1561,9 @@ impl InstancePool {
                 Arc::clone(&fuel_metrics),
                 Arc::clone(&instance_memory_records),
                 Arc::clone(&memory_registration_lock),
+                None,
             )
-            .await?;
+                .await?;
 
             let slot_memory_records = instance_memory_records
                 .lock()
@@ -1672,5 +1676,11 @@ impl InstancePool {
 
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    async fn current_network_config(
+        &self,
+    ) -> Option<(Arc<ServiceRegistry>, Arc<String>)> {
+        self.network_config.read().await.clone()
     }
 }
