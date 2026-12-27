@@ -1,30 +1,56 @@
 use std::{
+    convert::Infallible,
     future::Future,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc,
+        Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::memory::{MemoryRecord, MemoryRegistry};
 
-use http_body_util::BodyExt;
-use hyper::{Request, Response, Uri, body::Incoming, header::HeaderValue};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Request,
+    Response,
+    StatusCode,
+    Uri,
+    body::Incoming,
+    header::HeaderValue,
+    server::conn::http1,
+    service::service_fn,
+};
+
 use serde_json::json;
 
 use bytes::Bytes;
 use http_body_util::Full;
 use std::net::SocketAddr;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{
+    net::TcpListener,
+    sync::{oneshot, Mutex, RwLock, mpsc},
+};
 
 use wasmtime::component::ResourceTable;
 use wasmtime::{ResourceLimiter, Store};
 
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
-    RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
+    RequestOptions,
+    WasiBody,
+    WasiHttpCtx,
+    WasiHttpCtxView,
+    WasiHttpHooks,
+    WasiHttpView,
     default_send_request,
-    p2::bindings::{Proxy, ProxyPre},
+    io::TokioIo,
+    p2::bindings::{
+        Proxy,
+        ProxyPre,
+        http::types::Scheme,
+    },
 };
 
 use crate::{network::ServiceRegistry, telemetry::Telemetry};
@@ -1518,6 +1544,328 @@ pub struct InstancePool {
     network_config: RwLock<Option<(Arc<ServiceRegistry>, Arc<String>)>>,
 }
 
+const RECOVERY_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ReadinessResult {
+    status_code: u16,
+    body_verified: bool,
+    duration_ms: u128,
+}
+
+async fn verify_runtime_readiness(
+    runtime: &mut RuntimeInstance,
+    fuel_metrics: &FuelMetrics,
+) -> wasmtime::Result<ReadinessResult> {
+    let started_at = Instant::now();
+    // ---------------------------------------------------------
+    // 1. Create a temporary loopback HTTP server.
+    //
+    // This gives us a genuine hyper::Request<Incoming>,
+    // which is required by WasiHttpCtx::new_incoming_request().
+    // ---------------------------------------------------------
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| {
+            wasmtime::Error::msg(format!(
+                    "readiness listener creation failed: {error}"
+            ))
+        })?;
+
+    let address = listener.local_addr().map_err(|error| {
+        wasmtime::Error::msg(format!(
+                "readiness listener address failed: {error}"
+        ))
+    })?;
+
+    let (request_tx, request_rx) =
+        oneshot::channel::<Request<Incoming>>();
+
+    let request_tx = Arc::new(StdMutex::new(Some(request_tx)));
+
+    // ---------------------------------------------------------
+    // 2. Serve one internal HTTP request and forward it to
+    //    the readiness probe.
+    // ---------------------------------------------------------
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let request_sender = Arc::clone(&request_tx);
+
+        let service = service_fn(
+            move |request: Request<Incoming>| {
+                let request_sender = Arc::clone(&request_sender);
+
+                async move {
+                    let sender = request_sender
+                        .lock()
+                        .unwrap()
+                        .take();
+
+                    if let Some(sender) = sender {
+                        let _ = sender.send(request);
+                    }
+
+                    let response = Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(Full::new(Bytes::new()))
+                        .expect("valid internal readiness response");
+
+                    Ok::<_, Infallible>(response)
+                }
+            },
+        );
+
+        http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(stream),
+                service,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+
+        Ok::<(), String>(())
+    });
+
+    // ---------------------------------------------------------
+    // 3. Generate a real GET /health request.
+    // ---------------------------------------------------------
+
+    let url = format!("http://{address}/health");
+
+    let client_result = tokio::time::timeout(
+        RECOVERY_READINESS_TIMEOUT,
+        reqwest::Client::new()
+        .get(&url)
+        .send(),
+    )
+        .await
+        .map_err(|_| {
+            wasmtime::Error::msg(
+                "readiness HTTP request timed out"
+            )
+        })?
+    .map_err(|error| {
+        wasmtime::Error::msg(format!(
+                "readiness HTTP request failed: {error}"
+        ))
+    })?;
+
+    // The internal transport should receive the HTTP 204
+    // response from the temporary Hyper server.
+    if !client_result.status().is_success() {
+        server_task.abort();
+
+        return Err(wasmtime::Error::msg(format!(
+                    "readiness transport returned HTTP {}",
+                    client_result.status()
+        )));
+    }
+
+    // Obtain the genuine Incoming request.
+    let request = tokio::time::timeout(
+        RECOVERY_READINESS_TIMEOUT,
+        request_rx,
+    )
+        .await
+        .map_err(|_| {
+            wasmtime::Error::msg(
+                "readiness request forwarding timed out"
+            )
+        })?
+    .map_err(|_| {
+        wasmtime::Error::msg(
+            "readiness request channel closed"
+        )
+    })?;
+
+    // The temporary HTTP server should now have completed.
+    let server_result = tokio::time::timeout(
+        RECOVERY_READINESS_TIMEOUT,
+        server_task,
+    )
+        .await
+        .map_err(|_| {
+            wasmtime::Error::msg(
+                "readiness HTTP server timed out"
+            )
+        })?
+    .map_err(|error| {
+        wasmtime::Error::msg(format!(
+                "readiness HTTP server task failed: {error}"
+        ))
+    })?;
+
+    server_result.map_err(|error| {
+        wasmtime::Error::msg(format!(
+                "readiness HTTP server failed: {error}"
+        ))
+    })?;
+
+    // ---------------------------------------------------------
+    // 4. Convert the HTTP request into a WASI HTTP request.
+    // ---------------------------------------------------------
+
+    runtime
+        .store
+        .set_fuel(fuel_metrics.current_budget())?;
+
+    let incoming = runtime
+        .store
+        .data_mut()
+        .http()
+        .new_incoming_request(
+            Scheme::Http,
+            request,
+        )
+        .map_err(|error| {
+            wasmtime::Error::msg(format!(
+                    "failed to create WASI readiness request: {error}"
+            ))
+        })?;
+
+    let (response_tx, mut response_rx) =
+        oneshot::channel();
+
+    let out = runtime
+        .store
+        .data_mut()
+        .http()
+        .new_response_outparam(response_tx)
+        .map_err(|error| {
+            wasmtime::Error::msg(format!(
+                    "failed to create WASI readiness response: {error}"
+            ))
+        })?;
+
+    // ---------------------------------------------------------
+    // 5. Execute the guest's actual /health handler.
+    // ---------------------------------------------------------
+
+    let handler = runtime
+        .proxy
+        .wasi_http_incoming_handler();
+
+    let execution = handler.call_handle(
+        &mut runtime.store,
+        incoming,
+        out,
+    );
+
+    let execution_result = tokio::time::timeout(
+        RECOVERY_READINESS_TIMEOUT,
+        execution,
+    )
+        .await;
+
+    runtime
+        .store
+        .data_mut()
+        .clear_request_context();
+
+    match execution_result {
+        Ok(Ok(())) => {}
+
+        Ok(Err(error)) => {
+            return Err(wasmtime::Error::msg(format!(
+                        "readiness guest execution failed: {error}"
+            )));
+        }
+
+        Err(_) => {
+            return Err(wasmtime::Error::msg(
+                    "readiness guest execution timed out"
+            ));
+        }
+    }
+
+    // ---------------------------------------------------------
+    // 6. Retrieve the guest-generated HTTP response.
+    // ---------------------------------------------------------
+
+    let response = tokio::time::timeout(
+        RECOVERY_READINESS_TIMEOUT,
+        &mut response_rx,
+    )
+        .await
+        .map_err(|_| {
+            wasmtime::Error::msg(
+                "readiness response timed out"
+            )
+        })?
+    .map_err(|error| {
+        wasmtime::Error::msg(format!(
+                "readiness response channel failed: {error}"
+        ))
+    })?
+    .map_err(|error| {
+        wasmtime::Error::msg(format!(
+                "guest readiness response failed: {error}"
+        ))
+    })?;
+
+    let status_code = response.status().as_u16();
+
+    let (_, body) = response.into_parts();
+
+    let collected = tokio::time::timeout(
+        RECOVERY_READINESS_TIMEOUT,
+        body.collect(),
+    )
+        .await
+        .map_err(|_| {
+            wasmtime::Error::msg(
+                "readiness response body timed out"
+            )
+        })?
+    .map_err(|error| {
+        wasmtime::Error::msg(format!(
+                "readiness response body collection failed: {error}"
+        ))
+    })?;
+
+    let body_bytes = collected.to_bytes();
+
+    // ---------------------------------------------------------
+    // 7. Verify HTTP status and application-level health.
+    // ---------------------------------------------------------
+
+    if status_code != StatusCode::OK.as_u16() {
+        return Err(wasmtime::Error::msg(format!(
+                    "readiness verification returned HTTP {status_code}"
+        )));
+    }
+
+    let body_json: serde_json::Value =
+        serde_json::from_slice(&body_bytes)
+        .map_err(|error| {
+            wasmtime::Error::msg(format!(
+                    "readiness response is not valid JSON: {error}"
+            ))
+        })?;
+
+    let body_verified =
+        body_json.get("status")
+        .and_then(serde_json::Value::as_str)
+        == Some("healthy");
+
+    if !body_verified {
+        return Err(wasmtime::Error::msg(format!(
+                    "readiness body verification failed: {}",
+                    String::from_utf8_lossy(&body_bytes)
+        )));
+    }
+
+    Ok(ReadinessResult {
+        status_code,
+        body_verified,
+        duration_ms: started_at.elapsed().as_millis(),
+    })
+}
+
 impl InstancePool {
     pub async fn create(
         pre: Arc<ProxyPre<HostState>>,
@@ -1690,8 +2038,11 @@ impl InstancePool {
         self.network_config.read().await.clone()
     }
 
-    pub async fn recover_slot(&self, slot: &Arc<InstanceSlot>) -> wasmtime::Result<bool> {
-        // Prevent concurrent recovery attempts for the same instance.
+    pub async fn recover_slot(
+        &self,
+        slot: &Arc<InstanceSlot>,
+    ) -> wasmtime::Result<bool> {
+        // Prevent concurrent recovery attempts for this instance.
         let _recovery_guard = slot.recovery_lock.lock().await;
 
         // Another recovery may already have restored this slot.
@@ -1699,6 +2050,7 @@ impl InstancePool {
             return Ok(true);
         }
 
+        let recovery_started_at = Instant::now();
         let previous_generation = slot.generation();
 
         self.telemetry.record(
@@ -1708,15 +2060,25 @@ impl InstancePool {
             None,
             json!({
                 "previous_generation": previous_generation,
-                "recovery_strategy": "runtime_reinitialization",
+                "recovery_strategy": "transactional_runtime_reinitialization",
                 "preserve_service_identity": true,
-                "preserve_request_queue": true
+                "preserve_request_queue": true,
+                "readiness_verification_required": true
             }),
         );
 
         let network_config = self.current_network_config().await;
 
-        let replacement = match create_runtime_instance(
+        // ---------------------------------------------------------
+        // 1. Build replacement using temporary memory records.
+        //
+        // Do not modify the active slot's memory records yet.
+        // ---------------------------------------------------------
+
+        let temporary_memory_records =
+            Arc::new(StdMutex::new(Vec::new()));
+
+        let mut replacement = match create_runtime_instance(
             &self.pre,
             &self.workload_name,
             &slot.id,
@@ -1724,13 +2086,14 @@ impl InstancePool {
             Arc::clone(&self.memory_registry),
             Arc::clone(&slot.memory_metrics),
             Arc::clone(&slot.fuel_metrics),
-            Arc::clone(&slot.memory_records),
+            Arc::clone(&temporary_memory_records),
             Arc::clone(&self.memory_registration_lock),
             network_config,
         )
-        .await
+            .await
         {
             Ok(runtime) => runtime,
+
             Err(error) => {
                 self.telemetry.record(
                     "service.recovery.failed",
@@ -1739,6 +2102,7 @@ impl InstancePool {
                     None,
                     json!({
                         "previous_generation": previous_generation,
+                        "failure_stage": "runtime_initialization",
                         "error": error.to_string(),
                         "instance_health": "unhealthy"
                     }),
@@ -1748,15 +2112,157 @@ impl InstancePool {
             }
         };
 
-        // Replace only the runtime resources; retain the logical slot.
+        self.telemetry.record(
+            "service.recovery.runtime_initialized",
+            &self.workload_name,
+            Some(&slot.id),
+            None,
+            json!({
+                "previous_generation": previous_generation,
+                "runtime_initialized": true,
+                "runtime_activated": false
+            }),
+        );
+
+        // ---------------------------------------------------------
+        // 2. Verify the replacement before activating it.
+        // ---------------------------------------------------------
+
+        let readiness_started_at = Instant::now();
+
+        self.telemetry.record(
+            "service.recovery.readiness_check.started",
+            &self.workload_name,
+            Some(&slot.id),
+            None,
+            json!({
+                "previous_generation": previous_generation,
+                "probe": "GET /health",
+                "expected_status": 200,
+                "expected_body_status": "healthy"
+            }),
+        );
+
+        let readiness_result = verify_runtime_readiness(
+            &mut replacement,
+            &slot.fuel_metrics,
+        )
+            .await;
+
+        let readiness = match readiness_result {
+            Ok(result) => result,
+
+            Err(error) => {
+                let readiness_duration_ms =
+                    readiness_started_at.elapsed().as_millis();
+
+                self.telemetry.record(
+                    "service.recovery.readiness_check.failed",
+                    &self.workload_name,
+                    Some(&slot.id),
+                    None,
+                    json!({
+                        "previous_generation": previous_generation,
+                        "probe": "GET /health",
+                        "duration_ms": readiness_duration_ms,
+                        "error": error.to_string()
+                    }),
+                );
+
+                self.telemetry.record(
+                    "service.recovery.failed",
+                    &self.workload_name,
+                    Some(&slot.id),
+                    None,
+                    json!({
+                        "previous_generation": previous_generation,
+                        "failure_stage": "readiness_verification",
+                        "error": error.to_string(),
+                        "instance_health": "unhealthy",
+                        "replacement_activated": false
+                    }),
+                );
+
+                // The replacement is dropped here.
+                // The existing slot remains unhealthy.
+                // Its generation and active runtime are unchanged.
+                return Err(error);
+            }
+        };
+
+        self.telemetry.record(
+            "service.recovery.readiness_check.completed",
+            &self.workload_name,
+            Some(&slot.id),
+            None,
+            json!({
+                "previous_generation": previous_generation,
+                "probe": "GET /health",
+                "status_code": readiness.status_code,
+                "body_verified": readiness.body_verified,
+                "duration_ms": readiness.duration_ms,
+                "readiness": "ready"
+            }),
+        );
+
+        // ---------------------------------------------------------
+        // 3. Commit the replacement transaction.
+        //
+        // Readiness has passed. We can now update the active slot.
+        // ---------------------------------------------------------
+
         {
+            // Acquire the runtime lock before modifying the active
+            // memory-record collection.
             let mut current_runtime = slot.runtime.lock().await;
+
+            // Copy the newly registered memory records.
+            let new_memory_records = {
+                let temporary_records = temporary_memory_records
+                    .lock()
+                    .map_err(|_| {
+                        wasmtime::Error::msg(
+                            "temporary memory-record lock poisoned"
+                        )
+                    })?;
+
+                temporary_records.clone()
+            };
+
+            // Commit the new records to the persistent slot.
+            {
+                let mut active_records = slot
+                    .memory_records
+                    .lock()
+                    .map_err(|_| {
+                        wasmtime::Error::msg(
+                            "active memory-record lock poisoned"
+                        )
+                    })?;
+
+                *active_records = new_memory_records;
+            }
+
+            // Rebind the replacement HostState to the persistent
+            // memory-record collection owned by the logical slot.
+            replacement.store.data_mut().memory_records =
+                Arc::clone(&slot.memory_records);
+
+            // Activate the replacement runtime.
             *current_runtime = replacement;
         }
 
-        let new_generation = slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // ---------------------------------------------------------
+        // 4. Publish the new generation and restore availability.
+        // ---------------------------------------------------------
+
+        let new_generation =
+            slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         slot.mark_healthy();
+
+        let total_recovery_duration_ms =
+            recovery_started_at.elapsed().as_millis();
 
         self.telemetry.record(
             "instance.generation.changed",
@@ -1776,18 +2282,28 @@ impl InstancePool {
             None,
             json!({
                 "generation": new_generation,
-                "recovery_strategy": "runtime_reinitialization",
+                "recovery_strategy": "transactional_runtime_reinitialization",
                 "instance_health": "healthy",
                 "store_replaced": true,
                 "component_replaced": true,
+                "readiness_verified": true,
+                "readiness_status_code": readiness.status_code,
+                "readiness_body_verified": readiness.body_verified,
+                "readiness_duration_ms": readiness.duration_ms,
+                "total_recovery_duration_ms": total_recovery_duration_ms,
                 "logical_instance_preserved": true,
-                "request_queue_preserved": true
+                "request_queue_preserved": true,
+                "failed_request_replayed": false
             }),
         );
 
         println!(
-            "[recovery] workload={} instance={} generation={} status=healthy",
-            self.workload_name, slot.id, new_generation
+            "[recovery] workload={} instance={} generation={} status=healthy readiness={}ms total={}ms",
+            self.workload_name,
+            slot.id,
+            new_generation,
+            readiness.duration_ms,
+            total_recovery_duration_ms
         );
 
         Ok(true)
