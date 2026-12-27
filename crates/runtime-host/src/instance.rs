@@ -2153,17 +2153,34 @@ impl InstancePool {
 
         // Test-only fault injection.
         //
-        // The real guest GET /health probe must succeed first.
-        // Then deliberately reject readiness before the commit phase.
-        let force_readiness_failure =
+        // Both modes execute the real guest GET /health probe first.
+        // Rejection happens before the transactional commit.
+
+        let target_instance =
+            self.workload_name == "users"
+            && slot.id.as_str() == "users-inst-001";
+
+        let force_readiness_failure_once =
             std::env::var("RUNTIME_HOST_TEST_FORCE_READINESS_FAILURE_ONCE")
             .ok()
             .as_deref()
             == Some("1");
 
-        let readiness_result = if force_readiness_failure
-            && self.workload_name == "users"
-            && slot.id.as_str() == "users-inst-001"
+        let force_readiness_failure_always =
+            std::env::var("RUNTIME_HOST_TEST_FORCE_READINESS_FAILURE_ALWAYS")
+            .ok()
+            .as_deref()
+            == Some("1");
+
+        let inject_persistent_failure =
+            readiness_result.is_ok()
+            && target_instance
+            && force_readiness_failure_always;
+
+        let inject_one_time_failure =
+            readiness_result.is_ok()
+            && target_instance
+            && force_readiness_failure_once
             && READINESS_FAILURE_INJECTED
             .compare_exchange(
                 false,
@@ -2171,20 +2188,32 @@ impl InstancePool {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
-        {
-            eprintln!(
-                "[test] Injecting one-time readiness rejection: workload={} instance={}",
-                self.workload_name,
-                slot.id
-            );
+            .is_ok();
 
-            Err(wasmtime::Error::msg(
-                    "test-only injected readiness rejection after successful guest health probe",
-            ))
-        } else {
-            readiness_result
-        };
+        let readiness_result =
+            if inject_persistent_failure {
+                eprintln!(
+                    "[test] Injecting persistent readiness rejection: workload={} instance={}",
+                    self.workload_name,
+                    slot.id
+                );
+
+                Err(wasmtime::Error::msg(
+                        "test-only persistent readiness rejection after successful guest health probe",
+                ))
+            } else if inject_one_time_failure {
+                eprintln!(
+                    "[test] Injecting one-time readiness rejection: workload={} instance={}",
+                    self.workload_name,
+                    slot.id
+                );
+
+                Err(wasmtime::Error::msg(
+                        "test-only injected readiness rejection after successful guest health probe",
+                ))
+            } else {
+                readiness_result
+            };
 
         let readiness = match readiness_result {
             Ok(result) => result,
