@@ -62,6 +62,8 @@ pub const MAX_ADAPTIVE_FUEL_BUDGET: u64 = 400_000_000;
 pub const MAX_FUEL_RECONFIGURATIONS: u64 = 2;
 pub const EPOCH_DEADLINE_TICKS: u8 = 40;
 
+static READINESS_FAILURE_INJECTED: AtomicBool = AtomicBool::new(false);
+
 /// Per-instance fuel controller. Fuel is reset before each request, so a
 /// reconfiguration changes the budget of subsequent executions without
 /// replacing the Store or Component Instance.
@@ -2148,6 +2150,41 @@ impl InstancePool {
             &slot.fuel_metrics,
         )
             .await;
+
+        // Test-only fault injection.
+        //
+        // The real guest GET /health probe must succeed first.
+        // Then deliberately reject readiness before the commit phase.
+        let force_readiness_failure =
+            std::env::var("RUNTIME_HOST_TEST_FORCE_READINESS_FAILURE_ONCE")
+            .ok()
+            .as_deref()
+            == Some("1");
+
+        let readiness_result = if force_readiness_failure
+            && self.workload_name == "users"
+            && slot.id.as_str() == "users-inst-001"
+            && READINESS_FAILURE_INJECTED
+            .compare_exchange(
+                false,
+                true,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            eprintln!(
+                "[test] Injecting one-time readiness rejection: workload={} instance={}",
+                self.workload_name,
+                slot.id
+            );
+
+            Err(wasmtime::Error::msg(
+                    "test-only injected readiness rejection after successful guest health probe",
+            ))
+        } else {
+            readiness_result
+        };
 
         let readiness = match readiness_result {
             Ok(result) => result,
