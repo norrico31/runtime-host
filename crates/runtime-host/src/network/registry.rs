@@ -44,7 +44,7 @@ impl ServiceRegistry {
     }
 
     //pub fn contains(&self, name: &str) -> bool {
-        //self.services.contains_key(name)
+    //self.services.contains_key(name)
     //}
 
     pub fn len(&self) -> usize {
@@ -52,10 +52,10 @@ impl ServiceRegistry {
     }
 
     //pub fn is_empty(&self) -> bool {
-        //self.services.is_empty()
+    //self.services.is_empty()
     //}
 
     //pub fn service_names(&self) -> impl Iterator<Item = &String> {
-        //self.services.keys()
+    //self.services.keys()
     //}
 }

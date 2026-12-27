@@ -641,38 +641,38 @@ impl Server {
                         match slot.reclaim_reclaimable_memory().await {
                             Ok((reclaimed_bytes, resident_before, resident_after))
                                 if reclaimed_bytes > 0 =>
-                                {
-                                    let resident_reduction =
-                                        resident_before.saturating_sub(resident_after);
+                            {
+                                let resident_reduction =
+                                    resident_before.saturating_sub(resident_after);
 
-                                    server.telemetry.record(
-                                        "resource.memory.pages_reclaimed",
-                                        &server.component,
-                                        Some(&slot.id),
-                                        None,
-                                        json!({
-                                            "reclaimed_bytes": reclaimed_bytes,
-                                            "reclaimed_mib":
-                                                reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                                "resident_bytes_before": resident_before,
-                                                "resident_bytes_after": resident_after,
-                                                "resident_reduction_bytes": resident_reduction,
-                                                "resident_reduction_mib":
-                                                    resident_reduction as f64 / (1024.0 * 1024.0),
-                                                    "mechanism": "MADV_DONTNEED",
-                                                    "measurement": "mincore",
-                                                    "instance_replaced": false
-                                        }),
-                                    );
+                                server.telemetry.record(
+                                    "resource.memory.pages_reclaimed",
+                                    &server.component,
+                                    Some(&slot.id),
+                                    None,
+                                    json!({
+                                        "reclaimed_bytes": reclaimed_bytes,
+                                        "reclaimed_mib":
+                                            reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                            "resident_bytes_before": resident_before,
+                                            "resident_bytes_after": resident_after,
+                                            "resident_reduction_bytes": resident_reduction,
+                                            "resident_reduction_mib":
+                                                resident_reduction as f64 / (1024.0 * 1024.0),
+                                                "mechanism": "MADV_DONTNEED",
+                                                "measurement": "mincore",
+                                                "instance_replaced": false
+                                    }),
+                                );
 
-                                    println!(
-                                        "Memory reclamation: instance={} reclaimed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
-                                        slot.id,
-                                        reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                        resident_before as f64 / (1024.0 * 1024.0),
-                                        resident_after as f64 / (1024.0 * 1024.0),
-                                    );
-                                }
+                                println!(
+                                    "Memory reclamation: instance={} reclaimed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
+                                    slot.id,
+                                    reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                    resident_before as f64 / (1024.0 * 1024.0),
+                                    resident_after as f64 / (1024.0 * 1024.0),
+                                );
+                            }
 
                             Ok(_) => {}
 
@@ -689,10 +689,9 @@ impl Server {
 
                                 eprintln!(
                                     "Memory reclamation failed: instance={} error={}",
-                                    slot.id,
-                                    error
+                                    slot.id, error
                                 );
-                                }
+                            }
                         }
                     }
 
@@ -703,50 +702,135 @@ impl Server {
                     last_activity = tokio::time::Instant::now();
 
                     // Recover before accepting another queued request.
+                    // Requests already in the bounded channel remain queued.
                     if !slot.is_healthy() {
+                        const MAX_RECOVERY_ATTEMPTS: u32 = 5;
+                        const INITIAL_BACKOFF: std::time::Duration =
+                            std::time::Duration::from_secs(1);
+                        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+                        const CIRCUIT_COOLDOWN: std::time::Duration =
+                            std::time::Duration::from_secs(60);
+
                         println!(
                             "[recovery] instance={} unhealthy; starting autonomous recovery",
                             slot.id
                         );
 
-                        let mut retry_delay = std::time::Duration::from_secs(1);
-
                         loop {
-                            match server.pool.recover_slot(&slot).await {
-                                Ok(true) => {
-                                    println!(
-                                        "[recovery] instance={} successfully recovered; resuming queue",
-                                        slot.id
-                                    );
+                            let mut retry_delay = INITIAL_BACKOFF;
+                            let mut recovered = false;
 
-                                    last_activity = tokio::time::Instant::now();
-                                    break;
+                            for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+                                println!(
+                                    "[recovery] instance={} attempt={}/{}",
+                                    slot.id, attempt, MAX_RECOVERY_ATTEMPTS
+                                );
+
+                                match server.pool.recover_slot(&slot).await {
+                                    Ok(true) => {
+                                        println!(
+                                            "[recovery] instance={} successfully recovered; resuming queue",
+                                            slot.id
+                                        );
+
+                                        server.telemetry.record(
+                                            "service.recovery.cycle_completed",
+                                            &server.component,
+                                            Some(&slot.id),
+                                            None,
+                                            json!({
+                                                "attempt": attempt,
+                                                "max_attempts": MAX_RECOVERY_ATTEMPTS,
+                                                "instance_health": "healthy"
+                                            }),
+                                        );
+
+                                        last_activity = tokio::time::Instant::now();
+                                        recovered = true;
+                                        break;
+                                    }
+
+                                    Ok(false) => {
+                                        eprintln!(
+                                            "[recovery] instance={} attempt={} did not restore health",
+                                            slot.id, attempt
+                                        );
+                                    }
+
+                                    Err(error) => {
+                                        eprintln!(
+                                            "[recovery] instance={} attempt={} failed: {}",
+                                            slot.id, attempt, error
+                                        );
+                                    }
                                 }
 
-                                Ok(false) => {
-                                    eprintln!(
-                                        "[recovery] instance={} recovery did not restore health",
-                                        slot.id
+                                if attempt < MAX_RECOVERY_ATTEMPTS {
+                                    server.telemetry.record(
+                                        "service.recovery.retry",
+                                        &server.component,
+                                        Some(&slot.id),
+                                        None,
+                                        json!({
+                                            "attempt": attempt,
+                                            "next_attempt": attempt + 1,
+                                            "max_attempts": MAX_RECOVERY_ATTEMPTS,
+                                            "backoff_ms": retry_delay.as_millis() as u64
+                                        }),
                                     );
-                                }
 
-                                Err(error) => {
-                                    eprintln!(
-                                        "[recovery] instance={} recovery failed: {}",
-                                        slot.id,
-                                        error
-                                    );
+                                    tokio::time::sleep(retry_delay).await;
+
+                                    retry_delay =
+                                        std::cmp::min(retry_delay.saturating_mul(2), MAX_BACKOFF);
                                 }
                             }
 
-                            tokio::time::sleep(retry_delay).await;
+                            if recovered {
+                                break;
+                            }
 
-                            retry_delay = std::cmp::min(
-                                retry_delay.saturating_mul(2),
-                                std::time::Duration::from_secs(30),
+                            // All attempts in this recovery cycle failed.
+                            server.telemetry.record(
+                                "service.recovery.circuit_open",
+                                &server.component,
+                                Some(&slot.id),
+                                None,
+                                json!({
+                                    "attempts": MAX_RECOVERY_ATTEMPTS,
+                                    "cooldown_ms": CIRCUIT_COOLDOWN.as_millis() as u64,
+                                    "instance_health": "unhealthy",
+                                    "queued_requests_preserved": true
+                                }),
+                            );
+
+                            eprintln!(
+                                "[recovery] instance={} circuit open; cooling down for {} seconds",
+                                slot.id,
+                                CIRCUIT_COOLDOWN.as_secs()
+                            );
+
+                            tokio::time::sleep(CIRCUIT_COOLDOWN).await;
+
+                            // Half-open: allow another bounded recovery cycle.
+                            server.telemetry.record(
+                                "service.recovery.circuit_half_open",
+                                &server.component,
+                                Some(&slot.id),
+                                None,
+                                json!({
+                                    "next_recovery_cycle": true,
+                                    "max_attempts": MAX_RECOVERY_ATTEMPTS
+                                }),
+                            );
+
+                            println!(
+                                "[recovery] instance={} circuit half-open; retrying recovery",
+                                slot.id
                             );
                         }
-                    }                }
+                    }
+                }
 
                 eprintln!("Request queue worker stopped: {}", slot.id);
             });

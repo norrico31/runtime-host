@@ -1569,7 +1569,7 @@ impl InstancePool {
                 Arc::clone(&memory_registration_lock),
                 None,
             )
-                .await?;
+            .await?;
 
             let slot_memory_records = instance_memory_records
                 .lock()
@@ -1686,16 +1686,11 @@ impl InstancePool {
         self.slots.is_empty()
     }
 
-    async fn current_network_config(
-        &self,
-    ) -> Option<(Arc<ServiceRegistry>, Arc<String>)> {
+    async fn current_network_config(&self) -> Option<(Arc<ServiceRegistry>, Arc<String>)> {
         self.network_config.read().await.clone()
     }
 
-    pub async fn recover_slot(
-        &self,
-        slot: &Arc<InstanceSlot>,
-    ) -> wasmtime::Result<bool> {
+    pub async fn recover_slot(&self, slot: &Arc<InstanceSlot>) -> wasmtime::Result<bool> {
         // Prevent concurrent recovery attempts for the same instance.
         let _recovery_guard = slot.recovery_lock.lock().await;
 
@@ -1733,7 +1728,7 @@ impl InstancePool {
             Arc::clone(&self.memory_registration_lock),
             network_config,
         )
-            .await
+        .await
         {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -1759,10 +1754,7 @@ impl InstancePool {
             *current_runtime = replacement;
         }
 
-        let new_generation = slot.generation.fetch_add(
-            1,
-            Ordering::SeqCst,
-        ) + 1;
+        let new_generation = slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         slot.mark_healthy();
 
@@ -1795,9 +1787,7 @@ impl InstancePool {
 
         println!(
             "[recovery] workload={} instance={} generation={} status=healthy",
-            self.workload_name,
-            slot.id,
-            new_generation
+            self.workload_name, slot.id, new_generation
         );
 
         Ok(true)
