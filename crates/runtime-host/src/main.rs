@@ -354,6 +354,12 @@ impl Server {
 
         let instance_id = slot.id.clone();
 
+        // Assign a stable request identity at admission, before queueing.
+        let request_number = self.request_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+
+        let request_id = format!("{}-req-{:06}", self.component, request_number);
+        let admitted_generation = slot.generation();
+
         let (response_tx, response_rx) =
             tokio::sync::oneshot::channel::<std::result::Result<HostResponse, String>>();
 
@@ -361,6 +367,8 @@ impl Server {
             request: req,
             peer_addr,
             local_addr,
+            request_id: request_id.clone(),
+            admitted_generation,
             response_tx,
         };
 
@@ -371,17 +379,33 @@ impl Server {
                 "request.failed",
                 &self.component,
                 Some(&instance_id),
-                None,
+                Some(&request_id),
                 json!({
                     "method": method,
                     "path": path,
                     "reason": "request_queue_full",
+                    "admitted_generation": admitted_generation,
                     "queue_capacity": instance::MAX_QUEUED_REQUESTS
                 }),
             );
 
             return Ok(service_unavailable("instance request queue full"));
         }
+
+        self.telemetry.record(
+            "request.queued",
+            &self.component,
+            Some(&instance_id),
+            Some(&request_id),
+            json!({
+                "method": method,
+                "path": path,
+                "request_id": request_id,
+                "admitted_generation": admitted_generation,
+                "queue_depth": slot.queue_depth(),
+                "queue_capacity": instance::MAX_QUEUED_REQUESTS
+            }),
+        );
 
         // Wait for this queued request to be processed by its worker.
         match response_rx.await {
@@ -630,6 +654,8 @@ impl Server {
                             job.request,
                             job.peer_addr,
                             job.local_addr,
+                            job.request_id,
+                            job.admitted_generation,
                         )
                         .await
                         .map_err(|error| error.to_string());
@@ -849,6 +875,8 @@ impl Server {
         req: hyper::Request<Incoming>,
         peer_addr: SocketAddr,
         local_addr: SocketAddr,
+        request_id: String,
+        admitted_generation: u64,
     ) -> Result<HostResponse> {
         let trace_id = req
             .headers()
@@ -882,10 +910,6 @@ impl Server {
         let method = req.method().to_string();
         let path = req.uri().path().to_string();
 
-        let request_number = self.request_sequence.fetch_add(1, Ordering::Relaxed) + 1;
-
-        let request_id = format!("{}-req-{:06}", self.component, request_number);
-
         let span_id = format!(
             "{}-span-{}",
             self.component,
@@ -910,7 +934,9 @@ impl Server {
                 "span_id": &span_id,
                 "parent_span_id": &parent_span_id,
                 "caller_service": &caller_service,
-                "caller_instance": &caller_instance
+                "caller_instance": &caller_instance,
+                "admitted_generation": admitted_generation,
+                "execution_generation": slot.generation(),
             }),
         );
 
