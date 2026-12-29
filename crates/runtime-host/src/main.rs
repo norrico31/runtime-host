@@ -639,13 +639,11 @@ impl Server {
                         }
                     };
 
+                    // Recover before accepting another queued request.
+                    // Requests already in the bounded channel remain queued.
                     if !slot.is_healthy() {
-                        let _ = job
-                            .response_tx
-                            .send(Ok(service_unavailable("instance quarantined")));
-
+                        server.recover_slot_with_retry(&slot).await;
                         last_activity = tokio::time::Instant::now();
-                        continue;
                     }
 
                     let response = server
@@ -725,136 +723,11 @@ impl Server {
                     // Never replay a request that may have partially executed.
                     let _ = job.response_tx.send(response);
 
-                    last_activity = tokio::time::Instant::now();
-
                     // Recover before accepting another queued request.
                     // Requests already in the bounded channel remain queued.
                     if !slot.is_healthy() {
-                        const MAX_RECOVERY_ATTEMPTS: u32 = 5;
-                        const INITIAL_BACKOFF: std::time::Duration =
-                            std::time::Duration::from_secs(1);
-                        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
-                        const CIRCUIT_COOLDOWN: std::time::Duration =
-                            std::time::Duration::from_secs(60);
-
-                        println!(
-                            "[recovery] instance={} unhealthy; starting autonomous recovery",
-                            slot.id
-                        );
-
-                        loop {
-                            let mut retry_delay = INITIAL_BACKOFF;
-                            let mut recovered = false;
-
-                            for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
-                                println!(
-                                    "[recovery] instance={} attempt={}/{}",
-                                    slot.id, attempt, MAX_RECOVERY_ATTEMPTS
-                                );
-
-                                match server.pool.recover_slot(&slot).await {
-                                    Ok(true) => {
-                                        println!(
-                                            "[recovery] instance={} successfully recovered; resuming queue",
-                                            slot.id
-                                        );
-
-                                        server.telemetry.record(
-                                            "service.recovery.cycle_completed",
-                                            &server.component,
-                                            Some(&slot.id),
-                                            None,
-                                            json!({
-                                                "attempt": attempt,
-                                                "max_attempts": MAX_RECOVERY_ATTEMPTS,
-                                                "instance_health": "healthy"
-                                            }),
-                                        );
-
-                                        last_activity = tokio::time::Instant::now();
-                                        recovered = true;
-                                        break;
-                                    }
-
-                                    Ok(false) => {
-                                        eprintln!(
-                                            "[recovery] instance={} attempt={} did not restore health",
-                                            slot.id, attempt
-                                        );
-                                    }
-
-                                    Err(error) => {
-                                        eprintln!(
-                                            "[recovery] instance={} attempt={} failed: {}",
-                                            slot.id, attempt, error
-                                        );
-                                    }
-                                }
-
-                                if attempt < MAX_RECOVERY_ATTEMPTS {
-                                    server.telemetry.record(
-                                        "service.recovery.retry",
-                                        &server.component,
-                                        Some(&slot.id),
-                                        None,
-                                        json!({
-                                            "attempt": attempt,
-                                            "next_attempt": attempt + 1,
-                                            "max_attempts": MAX_RECOVERY_ATTEMPTS,
-                                            "backoff_ms": retry_delay.as_millis() as u64
-                                        }),
-                                    );
-
-                                    tokio::time::sleep(retry_delay).await;
-
-                                    retry_delay =
-                                        std::cmp::min(retry_delay.saturating_mul(2), MAX_BACKOFF);
-                                }
-                            }
-
-                            if recovered {
-                                break;
-                            }
-
-                            // All attempts in this recovery cycle failed.
-                            server.telemetry.record(
-                                "service.recovery.circuit_open",
-                                &server.component,
-                                Some(&slot.id),
-                                None,
-                                json!({
-                                    "attempts": MAX_RECOVERY_ATTEMPTS,
-                                    "cooldown_ms": CIRCUIT_COOLDOWN.as_millis() as u64,
-                                    "instance_health": "unhealthy",
-                                    "queued_requests_preserved": true
-                                }),
-                            );
-
-                            eprintln!(
-                                "[recovery] instance={} circuit open; cooling down for {} seconds",
-                                slot.id,
-                                CIRCUIT_COOLDOWN.as_secs()
-                            );
-
-                            tokio::time::sleep(CIRCUIT_COOLDOWN).await;
-
-                            // Half-open: allow another bounded recovery cycle.
-                            server.telemetry.record(
-                                "service.recovery.circuit_half_open",
-                                &server.component,
-                                Some(&slot.id),
-                                None,
-                                json!({
-                                    "next_recovery_cycle": true,
-                                    "max_attempts": MAX_RECOVERY_ATTEMPTS
-                                }),
-                            );
-
-                            println!(
-                                "[recovery] instance={} circuit half-open; retrying recovery",
-                                slot.id
-                            );
-                        }
+                        server.recover_slot_with_retry(&slot).await;
+                        last_activity = tokio::time::Instant::now();
                     }
                 }
 
@@ -865,7 +738,128 @@ impl Server {
 
     // ------------------------------------------------------------
     // REQUEST EXECUTION
-    //
+    async fn recover_slot_with_retry(&self, slot: &Arc<instance::InstanceSlot>) {
+        const MAX_RECOVERY_ATTEMPTS: u32 = 5;
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+        const CIRCUIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+        println!(
+            "[recovery] instance={} unhealthy; starting autonomous recovery",
+            slot.id
+        );
+
+        loop {
+            let mut retry_delay = INITIAL_BACKOFF;
+            let mut recovered = false;
+
+            for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+                println!(
+                    "[recovery] instance={} attempt={}/{}",
+                    slot.id, attempt, MAX_RECOVERY_ATTEMPTS
+                );
+
+                match self.pool.recover_slot(slot).await {
+                    Ok(true) => {
+                        println!(
+                            "[recovery] instance={} successfully recovered; resuming queue",
+                            slot.id
+                        );
+
+                        self.telemetry.record(
+                            "service.recovery.cycle_completed",
+                            &self.component,
+                            Some(&slot.id),
+                            None,
+                            json!({
+                                "attempt": attempt,
+                                "max_attempts": MAX_RECOVERY_ATTEMPTS,
+                                "instance_health": "healthy"
+                            }),
+                        );
+
+                        recovered = true;
+                        break;
+                    }
+
+                    Ok(false) => {
+                        eprintln!(
+                            "[recovery] instance={} attempt={} did not restore health",
+                            slot.id, attempt
+                        );
+                    }
+
+                    Err(error) => {
+                        eprintln!(
+                            "[recovery] instance={} attempt={} failed: {}",
+                            slot.id, attempt, error
+                        );
+                    }
+                }
+
+                if attempt < MAX_RECOVERY_ATTEMPTS {
+                    self.telemetry.record(
+                        "service.recovery.retry",
+                        &self.component,
+                        Some(&slot.id),
+                        None,
+                        json!({
+                            "attempt": attempt,
+                            "next_attempt": attempt + 1,
+                            "max_attempts": MAX_RECOVERY_ATTEMPTS,
+                            "backoff_ms": retry_delay.as_millis() as u64
+                        }),
+                    );
+
+                    tokio::time::sleep(retry_delay).await;
+
+                    retry_delay = std::cmp::min(retry_delay.saturating_mul(2), MAX_BACKOFF);
+                }
+            }
+
+            if recovered {
+                return;
+            }
+
+            self.telemetry.record(
+                "service.recovery.circuit_open",
+                &self.component,
+                Some(&slot.id),
+                None,
+                json!({
+                    "attempts": MAX_RECOVERY_ATTEMPTS,
+                    "cooldown_ms": CIRCUIT_COOLDOWN.as_millis() as u64,
+                    "instance_health": "unhealthy",
+                    "queued_requests_preserved": true
+                }),
+            );
+
+            eprintln!(
+                "[recovery] instance={} circuit open; cooling down for {} seconds",
+                slot.id,
+                CIRCUIT_COOLDOWN.as_secs()
+            );
+
+            tokio::time::sleep(CIRCUIT_COOLDOWN).await;
+
+            self.telemetry.record(
+                "service.recovery.circuit_half_open",
+                &self.component,
+                Some(&slot.id),
+                None,
+                json!({
+                    "next_recovery_cycle": true,
+                    "max_attempts": MAX_RECOVERY_ATTEMPTS
+                }),
+            );
+
+            println!(
+                "[recovery] instance={} circuit half-open; retrying recovery",
+                slot.id
+            );
+        }
+    }
+
     // This contains the original WASM execution logic.
     // It is called only by the instance's queue worker.
     // ------------------------------------------------------------
