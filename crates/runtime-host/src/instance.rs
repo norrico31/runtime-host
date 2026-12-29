@@ -2,8 +2,7 @@ use std::{
     convert::Infallible,
     future::Future,
     sync::{
-        Arc,
-        Mutex as StdMutex,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -13,13 +12,7 @@ use crate::memory::{MemoryRecord, MemoryRegistry};
 
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    Request,
-    Response,
-    StatusCode,
-    Uri,
-    body::Incoming,
-    header::HeaderValue,
-    server::conn::http1,
+    Request, Response, StatusCode, Uri, body::Incoming, header::HeaderValue, server::conn::http1,
     service::service_fn,
 };
 
@@ -30,7 +23,7 @@ use std::net::SocketAddr;
 
 use tokio::{
     net::TcpListener,
-    sync::{oneshot, Mutex, RwLock, mpsc},
+    sync::{Mutex, RwLock, mpsc, oneshot},
 };
 
 use wasmtime::component::ResourceTable;
@@ -38,19 +31,10 @@ use wasmtime::{ResourceLimiter, Store};
 
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
-    RequestOptions,
-    WasiBody,
-    WasiHttpCtx,
-    WasiHttpCtxView,
-    WasiHttpHooks,
-    WasiHttpView,
+    RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
     default_send_request,
     io::TokioIo,
-    p2::bindings::{
-        Proxy,
-        ProxyPre,
-        http::types::Scheme,
-    },
+    p2::bindings::{Proxy, ProxyPre, http::types::Scheme},
 };
 
 use crate::{network::ServiceRegistry, telemetry::Telemetry};
@@ -108,6 +92,8 @@ pub struct FuelMetrics {
     reconfigurations: AtomicU64,
     exhaustions: AtomicU64,
     verification_pending: AtomicBool,
+    scale_up_steps_in_cycle: AtomicU64,
+    last_successful_consumed: AtomicU64,
 }
 
 impl FuelMetrics {
@@ -126,6 +112,8 @@ impl FuelMetrics {
             low_utilization_samples: AtomicU64::new(0),
             scale_up_reconfigurations: AtomicU64::new(0),
             scale_down_reconfigurations: AtomicU64::new(0),
+            scale_up_steps_in_cycle: AtomicU64::new(0),
+            last_successful_consumed: AtomicU64::new(0),
         }
     }
 
@@ -149,12 +137,13 @@ impl FuelMetrics {
         }
     }
 
-    /// Record a fuel trap as a lower-bound observation.
-    /// This is not a successful sample and must not update the EWMA
-    /// or rising-consumption predictor.
+    /// This is a failed execution, not a successful predictor sample.
+    /// The exhaustion counter is incremented here exactly once.
     pub fn record_exhaustion(&self, consumed_lower_bound: u64) {
         self.exhaustions.fetch_add(1, Ordering::Relaxed);
 
+        // Preserve last_consumed as the most recent execution observation,
+        // but do not contaminate the successful-sample predictor.
         self.last_consumed
             .store(consumed_lower_bound, Ordering::Release);
     }
@@ -171,14 +160,15 @@ impl FuelMetrics {
         self.verification_pending.swap(false, Ordering::AcqRel)
     }
 
-    /// Observe successful request fuel use and forecast the near-term trend.
-    /// Two consecutive increases plus a projected approach to 70% of the
-    /// current budget trigger an early increase; a single high-utilization
-    /// request can also trigger a protective increase.
+    /// Observe successful fuel consumption and forecast the near-term trend.
     pub fn observe_success(&self, consumed: u64) -> Option<FuelAdjustment> {
-        let previous = self.last_consumed.swap(consumed, Ordering::AcqRel);
-        let previous_ewma = self.ewma_consumed.load(Ordering::Relaxed);
+        self.last_consumed.store(consumed, Ordering::Release);
 
+        let previous = self
+            .last_successful_consumed
+            .swap(consumed, Ordering::AcqRel);
+
+        let previous_ewma = self.ewma_consumed.load(Ordering::Relaxed);
         let sample_count = self.samples.fetch_add(1, Ordering::Relaxed) + 1;
 
         let ewma = if sample_count == 1 {
@@ -206,7 +196,6 @@ impl FuelMetrics {
             consumed
         };
 
-        // Scale up: preserve existing predictive policy.
         let rising_trend = sample_count >= 3
             && rising_samples >= 2
             && (projected as u128) * 100 >= (budget as u128) * 70;
@@ -225,8 +214,6 @@ impl FuelMetrics {
             return self.grow_budget(reason, consumed, projected, ewma, rising_samples);
         }
 
-        // Scale down: require both a low sample and a sufficiently
-        // reduced EWMA to avoid reacting to one unusually light request.
         let low_sample = (consumed as u128) * 100 <= (budget as u128) * 40;
 
         let low_ewma = (ewma as u128) * 100 <= (budget as u128) * 60;
@@ -291,6 +278,9 @@ impl FuelMetrics {
         self.rising_samples.store(0, Ordering::Relaxed);
         self.verification_pending.store(true, Ordering::Release);
 
+        // A completed downscale starts a fresh bounded scale-up cycle.
+        self.scale_up_steps_in_cycle.store(0, Ordering::Release);
+
         Some(FuelAdjustment {
             previous_budget,
             new_budget,
@@ -303,20 +293,21 @@ impl FuelMetrics {
         })
     }
 
-    /// A fuel trap is a fallback signal, not the primary detection mechanism.
-    /// If an adaptive step remains, increase the next request's budget and
-    /// leave the persistent instance available for another attempt.
+    /// Attempt to increase the budget for subsequent requests after exhaustion.
+    /// record_exhaustion() owns exhaustion accounting. This method must not
+    /// increment the counter again.
     pub fn recover_after_exhaustion(&self) -> Option<FuelAdjustment> {
-        self.exhaustions.fetch_add(1, Ordering::Relaxed);
         let snapshot = self.snapshot();
-        let adjustment = self.grow_budget(
+
+        let lower_bound = snapshot.last_consumed;
+
+        self.grow_budget(
             "fuel_exhaustion_emergency_reconfiguration",
-            snapshot.last_consumed,
-            snapshot.last_consumed,
+            lower_bound,
+            lower_bound,
             snapshot.ewma_consumed,
             snapshot.rising_samples,
-        );
-        adjustment
+        )
     }
 
     fn grow_budget(
@@ -328,7 +319,7 @@ impl FuelMetrics {
         rising_samples: u64,
     ) -> Option<FuelAdjustment> {
         let previous_budget = self.current_budget();
-        let current_steps = self.scale_up_reconfigurations.load(Ordering::Relaxed);
+        let current_steps = self.scale_up_steps_in_cycle.load(Ordering::Acquire);
 
         if current_steps >= MAX_FUEL_RECONFIGURATIONS || previous_budget >= MAX_ADAPTIVE_FUEL_BUDGET
         {
@@ -355,13 +346,15 @@ impl FuelMetrics {
             return None;
         }
 
-        self.scale_up_reconfigurations
-            .fetch_add(1, Ordering::Relaxed);
-
         let reconfiguration_index = self.reconfigurations.fetch_add(1, Ordering::Relaxed) + 1;
 
         self.rising_samples.store(0, Ordering::Relaxed);
         self.verification_pending.store(true, Ordering::Release);
+
+        self.scale_up_steps_in_cycle.fetch_add(1, Ordering::AcqRel);
+
+        self.scale_up_reconfigurations
+            .fetch_add(1, Ordering::Relaxed);
 
         Some(FuelAdjustment {
             previous_budget,
@@ -382,6 +375,8 @@ pub struct RequestJob {
     pub request: Request<Incoming>,
     pub peer_addr: SocketAddr,
     pub local_addr: SocketAddr,
+    pub request_id: String,
+    pub admitted_generation: u64,
     pub response_tx: tokio::sync::oneshot::Sender<Result<QueuedResponse, String>>,
 }
 
@@ -1293,6 +1288,7 @@ impl InstanceSlot {
 
         Ok((total_reclaimed, resident_before, resident_after))
     }
+
     /// Shrinks the single guest linear memory in place.
     ///
     /// The runtime mutex prevents guest execution while memory is
@@ -1305,6 +1301,9 @@ impl InstanceSlot {
         &self,
         new_size: usize,
     ) -> Result<(usize, usize, usize), String> {
+        let mut runtime = self.runtime.lock().await;
+
+        // Snapshot memory records only after obtaining the runtime lock.
         let records = self
             .memory_records
             .lock()
@@ -1318,11 +1317,8 @@ impl InstanceSlot {
             ));
         }
 
-        // Wait for the executing request to finish.
-        // Queued requests remain buffered.
-        let mut runtime = self.runtime.lock().await;
-
         let record = &records[0];
+
         let base = record.base_address();
 
         if base == 0 {
@@ -1554,6 +1550,18 @@ struct ReadinessResult {
     duration_ms: u128,
 }
 
+/// Aborts the temporary readiness server if the probe exits early.
+///
+/// This prevents a failed or cancelled readiness check from leaving
+/// a detached listener task behind.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn verify_runtime_readiness(
     runtime: &mut RuntimeInstance,
     fuel_metrics: &FuelMetrics,
@@ -1565,22 +1573,15 @@ async fn verify_runtime_readiness(
     // This gives us a genuine hyper::Request<Incoming>,
     // which is required by WasiHttpCtx::new_incoming_request().
     // ---------------------------------------------------------
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|error| {
-            wasmtime::Error::msg(format!(
-                    "readiness listener creation failed: {error}"
-            ))
-        })?;
-
-    let address = listener.local_addr().map_err(|error| {
-        wasmtime::Error::msg(format!(
-                "readiness listener address failed: {error}"
-        ))
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|error| {
+        wasmtime::Error::msg(format!("readiness listener creation failed: {error}"))
     })?;
 
-    let (request_tx, request_rx) =
-        oneshot::channel::<Request<Incoming>>();
+    let address = listener.local_addr().map_err(|error| {
+        wasmtime::Error::msg(format!("readiness listener address failed: {error}"))
+    })?;
+
+    let (request_tx, request_rx) = oneshot::channel::<Request<Incoming>>();
 
     let request_tx = Arc::new(StdMutex::new(Some(request_tx)));
 
@@ -1589,48 +1590,37 @@ async fn verify_runtime_readiness(
     //    the readiness probe.
     // ---------------------------------------------------------
 
-    let server_task = tokio::spawn(async move {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|error| error.to_string())?;
+    let mut server_task = AbortOnDrop(tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
 
         let request_sender = Arc::clone(&request_tx);
 
-        let service = service_fn(
-            move |request: Request<Incoming>| {
-                let request_sender = Arc::clone(&request_sender);
+        let service = service_fn(move |request: Request<Incoming>| {
+            let request_sender = Arc::clone(&request_sender);
 
-                async move {
-                    let sender = request_sender
-                        .lock()
-                        .unwrap()
-                        .take();
+            async move {
+                let sender = request_sender.lock().unwrap().take();
 
-                    if let Some(sender) = sender {
-                        let _ = sender.send(request);
-                    }
-
-                    let response = Response::builder()
-                        .status(StatusCode::NO_CONTENT)
-                        .body(Full::new(Bytes::new()))
-                        .expect("valid internal readiness response");
-
-                    Ok::<_, Infallible>(response)
+                if let Some(sender) = sender {
+                    let _ = sender.send(request);
                 }
-            },
-        );
+
+                let response = Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(Full::new(Bytes::new()))
+                    .expect("valid internal readiness response");
+
+                Ok::<_, Infallible>(response)
+            }
+        });
 
         http1::Builder::new()
-            .serve_connection(
-                TokioIo::new(stream),
-                service,
-            )
+            .serve_connection(TokioIo::new(stream), service)
             .await
             .map_err(|error| error.to_string())?;
 
         Ok::<(), String>(())
-    });
+    }));
 
     // ---------------------------------------------------------
     // 3. Generate a real GET /health request.
@@ -1640,97 +1630,54 @@ async fn verify_runtime_readiness(
 
     let client_result = tokio::time::timeout(
         RECOVERY_READINESS_TIMEOUT,
-        reqwest::Client::new()
-        .get(&url)
-        .send(),
+        reqwest::Client::new().get(&url).send(),
     )
-        .await
-        .map_err(|_| {
-            wasmtime::Error::msg(
-                "readiness HTTP request timed out"
-            )
-        })?
-    .map_err(|error| {
-        wasmtime::Error::msg(format!(
-                "readiness HTTP request failed: {error}"
-        ))
-    })?;
+    .await
+    .map_err(|_| wasmtime::Error::msg("readiness HTTP request timed out"))?
+    .map_err(|error| wasmtime::Error::msg(format!("readiness HTTP request failed: {error}")))?;
 
     // The internal transport should receive the HTTP 204
     // response from the temporary Hyper server.
     if !client_result.status().is_success() {
-        server_task.abort();
-
         return Err(wasmtime::Error::msg(format!(
-                    "readiness transport returned HTTP {}",
-                    client_result.status()
+            "readiness transport returned HTTP {}",
+            client_result.status()
         )));
     }
 
     // Obtain the genuine Incoming request.
-    let request = tokio::time::timeout(
-        RECOVERY_READINESS_TIMEOUT,
-        request_rx,
-    )
+    let request = tokio::time::timeout(RECOVERY_READINESS_TIMEOUT, request_rx)
         .await
-        .map_err(|_| {
-            wasmtime::Error::msg(
-                "readiness request forwarding timed out"
-            )
-        })?
-    .map_err(|_| {
-        wasmtime::Error::msg(
-            "readiness request channel closed"
-        )
-    })?;
+        .map_err(|_| wasmtime::Error::msg("readiness request forwarding timed out"))?
+        .map_err(|_| wasmtime::Error::msg("readiness request channel closed"))?;
 
     // The temporary HTTP server should now have completed.
-    let server_result = tokio::time::timeout(
-        RECOVERY_READINESS_TIMEOUT,
-        server_task,
-    )
+    let server_result = tokio::time::timeout(RECOVERY_READINESS_TIMEOUT, &mut server_task.0)
         .await
-        .map_err(|_| {
-            wasmtime::Error::msg(
-                "readiness HTTP server timed out"
-            )
-        })?
-    .map_err(|error| {
-        wasmtime::Error::msg(format!(
-                "readiness HTTP server task failed: {error}"
-        ))
-    })?;
+        .map_err(|_| wasmtime::Error::msg("readiness HTTP server timed out"))?
+        .map_err(|error| {
+            wasmtime::Error::msg(format!("readiness HTTP server task failed: {error}"))
+        })?;
 
-    server_result.map_err(|error| {
-        wasmtime::Error::msg(format!(
-                "readiness HTTP server failed: {error}"
-        ))
-    })?;
+    server_result
+        .map_err(|error| wasmtime::Error::msg(format!("readiness HTTP server failed: {error}")))?;
 
     // ---------------------------------------------------------
     // 4. Convert the HTTP request into a WASI HTTP request.
     // ---------------------------------------------------------
 
-    runtime
-        .store
-        .set_fuel(fuel_metrics.current_budget())?;
+    runtime.store.set_fuel(fuel_metrics.current_budget())?;
 
     let incoming = runtime
         .store
         .data_mut()
         .http()
-        .new_incoming_request(
-            Scheme::Http,
-            request,
-        )
+        .new_incoming_request(Scheme::Http, request)
         .map_err(|error| {
-            wasmtime::Error::msg(format!(
-                    "failed to create WASI readiness request: {error}"
-            ))
+            wasmtime::Error::msg(format!("failed to create WASI readiness request: {error}"))
         })?;
 
-    let (response_tx, mut response_rx) =
-        oneshot::channel();
+    let (response_tx, mut response_rx) = oneshot::channel();
 
     let out = runtime
         .store
@@ -1738,49 +1685,32 @@ async fn verify_runtime_readiness(
         .http()
         .new_response_outparam(response_tx)
         .map_err(|error| {
-            wasmtime::Error::msg(format!(
-                    "failed to create WASI readiness response: {error}"
-            ))
+            wasmtime::Error::msg(format!("failed to create WASI readiness response: {error}"))
         })?;
 
     // ---------------------------------------------------------
     // 5. Execute the guest's actual /health handler.
     // ---------------------------------------------------------
 
-    let handler = runtime
-        .proxy
-        .wasi_http_incoming_handler();
+    let handler = runtime.proxy.wasi_http_incoming_handler();
 
-    let execution = handler.call_handle(
-        &mut runtime.store,
-        incoming,
-        out,
-    );
+    let execution = handler.call_handle(&mut runtime.store, incoming, out);
 
-    let execution_result = tokio::time::timeout(
-        RECOVERY_READINESS_TIMEOUT,
-        execution,
-    )
-        .await;
+    let execution_result = tokio::time::timeout(RECOVERY_READINESS_TIMEOUT, execution).await;
 
-    runtime
-        .store
-        .data_mut()
-        .clear_request_context();
+    runtime.store.data_mut().clear_request_context();
 
     match execution_result {
         Ok(Ok(())) => {}
 
         Ok(Err(error)) => {
             return Err(wasmtime::Error::msg(format!(
-                        "readiness guest execution failed: {error}"
+                "readiness guest execution failed: {error}"
             )));
         }
 
         Err(_) => {
-            return Err(wasmtime::Error::msg(
-                    "readiness guest execution timed out"
-            ));
+            return Err(wasmtime::Error::msg("readiness guest execution timed out"));
         }
     }
 
@@ -1788,46 +1718,28 @@ async fn verify_runtime_readiness(
     // 6. Retrieve the guest-generated HTTP response.
     // ---------------------------------------------------------
 
-    let response = tokio::time::timeout(
-        RECOVERY_READINESS_TIMEOUT,
-        &mut response_rx,
-    )
+    let response = tokio::time::timeout(RECOVERY_READINESS_TIMEOUT, &mut response_rx)
         .await
-        .map_err(|_| {
-            wasmtime::Error::msg(
-                "readiness response timed out"
-            )
+        .map_err(|_| wasmtime::Error::msg("readiness response timed out"))?
+        .map_err(|error| {
+            wasmtime::Error::msg(format!("readiness response channel failed: {error}"))
         })?
-    .map_err(|error| {
-        wasmtime::Error::msg(format!(
-                "readiness response channel failed: {error}"
-        ))
-    })?
-    .map_err(|error| {
-        wasmtime::Error::msg(format!(
-                "guest readiness response failed: {error}"
-        ))
-    })?;
+        .map_err(|error| {
+            wasmtime::Error::msg(format!("guest readiness response failed: {error}"))
+        })?;
 
     let status_code = response.status().as_u16();
 
     let (_, body) = response.into_parts();
 
-    let collected = tokio::time::timeout(
-        RECOVERY_READINESS_TIMEOUT,
-        body.collect(),
-    )
+    let collected = tokio::time::timeout(RECOVERY_READINESS_TIMEOUT, body.collect())
         .await
-        .map_err(|_| {
-            wasmtime::Error::msg(
-                "readiness response body timed out"
-            )
-        })?
-    .map_err(|error| {
-        wasmtime::Error::msg(format!(
+        .map_err(|_| wasmtime::Error::msg("readiness response body timed out"))?
+        .map_err(|error| {
+            wasmtime::Error::msg(format!(
                 "readiness response body collection failed: {error}"
-        ))
-    })?;
+            ))
+        })?;
 
     let body_bytes = collected.to_bytes();
 
@@ -1837,27 +1749,21 @@ async fn verify_runtime_readiness(
 
     if status_code != StatusCode::OK.as_u16() {
         return Err(wasmtime::Error::msg(format!(
-                    "readiness verification returned HTTP {status_code}"
+            "readiness verification returned HTTP {status_code}"
         )));
     }
 
-    let body_json: serde_json::Value =
-        serde_json::from_slice(&body_bytes)
-        .map_err(|error| {
-            wasmtime::Error::msg(format!(
-                    "readiness response is not valid JSON: {error}"
-            ))
-        })?;
+    let body_json: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|error| {
+        wasmtime::Error::msg(format!("readiness response is not valid JSON: {error}"))
+    })?;
 
     let body_verified =
-        body_json.get("status")
-        .and_then(serde_json::Value::as_str)
-        == Some("healthy");
+        body_json.get("status").and_then(serde_json::Value::as_str) == Some("healthy");
 
     if !body_verified {
         return Err(wasmtime::Error::msg(format!(
-                    "readiness body verification failed: {}",
-                    String::from_utf8_lossy(&body_bytes)
+            "readiness body verification failed: {}",
+            String::from_utf8_lossy(&body_bytes)
         )));
     }
 
@@ -2040,10 +1946,7 @@ impl InstancePool {
         self.network_config.read().await.clone()
     }
 
-    pub async fn recover_slot(
-        &self,
-        slot: &Arc<InstanceSlot>,
-    ) -> wasmtime::Result<bool> {
+    pub async fn recover_slot(&self, slot: &Arc<InstanceSlot>) -> wasmtime::Result<bool> {
         // Prevent concurrent recovery attempts for this instance.
         let _recovery_guard = slot.recovery_lock.lock().await;
 
@@ -2077,8 +1980,7 @@ impl InstancePool {
         // Do not modify the active slot's memory records yet.
         // ---------------------------------------------------------
 
-        let temporary_memory_records =
-            Arc::new(StdMutex::new(Vec::new()));
+        let temporary_memory_records = Arc::new(StdMutex::new(Vec::new()));
 
         let mut replacement = match create_runtime_instance(
             &self.pre,
@@ -2092,7 +1994,7 @@ impl InstancePool {
             Arc::clone(&self.memory_registration_lock),
             network_config,
         )
-            .await
+        .await
         {
             Ok(runtime) => runtime,
 
@@ -2145,45 +2047,42 @@ impl InstancePool {
             }),
         );
 
-        let readiness_result = verify_runtime_readiness(
-            &mut replacement,
-            &slot.fuel_metrics,
+        let readiness_result = match tokio::time::timeout(
+            RECOVERY_READINESS_TIMEOUT,
+            verify_runtime_readiness(&mut replacement, &slot.fuel_metrics),
         )
-            .await;
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(wasmtime::Error::msg(
+                "total runtime readiness deadline exceeded",
+            )),
+        };
 
         // Test-only fault injection.
         //
         // The real guest GET /health probe always executes first.
         // The first N successful readiness probes are deliberately rejected.
         // Subsequent probes are allowed to pass.
-        let target_instance =
-            self.workload_name == "users"
-            && slot.id.as_str() == "users-inst-001";
+        let target_instance = self.workload_name == "users" && slot.id.as_str() == "users-inst-001";
 
-        let readiness_failure_limit = std::env::var(
-            "RUNTIME_HOST_TEST_FORCE_READINESS_FAILURES",
-        )
+        let readiness_failure_limit = std::env::var("RUNTIME_HOST_TEST_FORCE_READINESS_FAILURES")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
 
-        let inject_readiness_failure =
-            readiness_result.is_ok()
+        let inject_readiness_failure = readiness_result.is_ok()
             && target_instance
             && readiness_failure_limit > 0
             && READINESS_FAILURES_INJECTED
-            .fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |current| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                     if current < readiness_failure_limit {
                         Some(current + 1)
                     } else {
                         None
                     }
-                },
-            )
-            .is_ok();
+                })
+                .is_ok();
 
         let readiness_result = if inject_readiness_failure {
             eprintln!(
@@ -2195,7 +2094,7 @@ impl InstancePool {
             );
 
             Err(wasmtime::Error::msg(
-                    "test-only readiness rejection after successful guest health probe",
+                "test-only readiness rejection after successful guest health probe",
             ))
         } else {
             readiness_result
@@ -2205,8 +2104,7 @@ impl InstancePool {
             Ok(result) => result,
 
             Err(error) => {
-                let readiness_duration_ms =
-                    readiness_started_at.elapsed().as_millis();
+                let readiness_duration_ms = readiness_started_at.elapsed().as_millis();
 
                 self.telemetry.record(
                     "service.recovery.readiness_check.failed",
@@ -2272,11 +2170,7 @@ impl InstancePool {
             let new_memory_records = {
                 let temporary_records = temporary_memory_records
                     .lock()
-                    .map_err(|_| {
-                        wasmtime::Error::msg(
-                            "temporary memory-record lock poisoned"
-                        )
-                    })?;
+                    .map_err(|_| wasmtime::Error::msg("temporary memory-record lock poisoned"))?;
 
                 temporary_records.clone()
             };
@@ -2286,19 +2180,14 @@ impl InstancePool {
                 let mut active_records = slot
                     .memory_records
                     .lock()
-                    .map_err(|_| {
-                        wasmtime::Error::msg(
-                            "active memory-record lock poisoned"
-                        )
-                    })?;
+                    .map_err(|_| wasmtime::Error::msg("active memory-record lock poisoned"))?;
 
                 *active_records = new_memory_records;
             }
 
             // Rebind the replacement HostState to the persistent
             // memory-record collection owned by the logical slot.
-            replacement.store.data_mut().memory_records =
-                Arc::clone(&slot.memory_records);
+            replacement.store.data_mut().memory_records = Arc::clone(&slot.memory_records);
 
             // Activate the replacement runtime.
             *current_runtime = replacement;
@@ -2308,13 +2197,11 @@ impl InstancePool {
         // 4. Publish the new generation and restore availability.
         // ---------------------------------------------------------
 
-        let new_generation =
-            slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let new_generation = slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         slot.mark_healthy();
 
-        let total_recovery_duration_ms =
-            recovery_started_at.elapsed().as_millis();
+        let total_recovery_duration_ms = recovery_started_at.elapsed().as_millis();
 
         self.telemetry.record(
             "instance.generation.changed",
