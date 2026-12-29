@@ -62,7 +62,7 @@ pub const MAX_ADAPTIVE_FUEL_BUDGET: u64 = 400_000_000;
 pub const MAX_FUEL_RECONFIGURATIONS: u64 = 2;
 pub const EPOCH_DEADLINE_TICKS: u8 = 40;
 
-static READINESS_FAILURE_INJECTED: AtomicBool = AtomicBool::new(false);
+static READINESS_FAILURES_INJECTED: AtomicUsize = AtomicUsize::new(0);
 
 /// Per-instance fuel controller. Fuel is reset before each request, so a
 /// reconfiguration changes the budget of subsequent executions without
@@ -2153,67 +2153,53 @@ impl InstancePool {
 
         // Test-only fault injection.
         //
-        // Both modes execute the real guest GET /health probe first.
-        // Rejection happens before the transactional commit.
-
+        // The real guest GET /health probe always executes first.
+        // The first N successful readiness probes are deliberately rejected.
+        // Subsequent probes are allowed to pass.
         let target_instance =
             self.workload_name == "users"
             && slot.id.as_str() == "users-inst-001";
 
-        let force_readiness_failure_once =
-            std::env::var("RUNTIME_HOST_TEST_FORCE_READINESS_FAILURE_ONCE")
+        let readiness_failure_limit = std::env::var(
+            "RUNTIME_HOST_TEST_FORCE_READINESS_FAILURES",
+        )
             .ok()
-            .as_deref()
-            == Some("1");
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
 
-        let force_readiness_failure_always =
-            std::env::var("RUNTIME_HOST_TEST_FORCE_READINESS_FAILURE_ALWAYS")
-            .ok()
-            .as_deref()
-            == Some("1");
-
-        let inject_persistent_failure =
+        let inject_readiness_failure =
             readiness_result.is_ok()
             && target_instance
-            && force_readiness_failure_always;
-
-        let inject_one_time_failure =
-            readiness_result.is_ok()
-            && target_instance
-            && force_readiness_failure_once
-            && READINESS_FAILURE_INJECTED
-            .compare_exchange(
-                false,
-                true,
+            && readiness_failure_limit > 0
+            && READINESS_FAILURES_INJECTED
+            .fetch_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
+                |current| {
+                    if current < readiness_failure_limit {
+                        Some(current + 1)
+                    } else {
+                        None
+                    }
+                },
             )
             .is_ok();
 
-        let readiness_result =
-            if inject_persistent_failure {
-                eprintln!(
-                    "[test] Injecting persistent readiness rejection: workload={} instance={}",
-                    self.workload_name,
-                    slot.id
-                );
+        let readiness_result = if inject_readiness_failure {
+            eprintln!(
+                "[test] Injecting readiness rejection: workload={} instance={} injected={}/{}",
+                self.workload_name,
+                slot.id,
+                READINESS_FAILURES_INJECTED.load(Ordering::Acquire),
+                readiness_failure_limit,
+            );
 
-                Err(wasmtime::Error::msg(
-                        "test-only persistent readiness rejection after successful guest health probe",
-                ))
-            } else if inject_one_time_failure {
-                eprintln!(
-                    "[test] Injecting one-time readiness rejection: workload={} instance={}",
-                    self.workload_name,
-                    slot.id
-                );
-
-                Err(wasmtime::Error::msg(
-                        "test-only injected readiness rejection after successful guest health probe",
-                ))
-            } else {
-                readiness_result
-            };
+            Err(wasmtime::Error::msg(
+                    "test-only readiness rejection after successful guest health probe",
+            ))
+        } else {
+            readiness_result
+        };
 
         let readiness = match readiness_result {
             Ok(result) => result,
