@@ -646,6 +646,49 @@ impl Server {
                         last_activity = tokio::time::Instant::now();
                     }
 
+                    // TEST ONLY: hold /test-timeout before guest execution
+                    // so concurrent requests can enter the FIFO queue.
+                    if job.request.uri().path() == "/test-timeout" {
+                        let delay_ms = std::env::var("RUNTIME_HOST_TEST_PRE_EXECUTION_DELAY_MS")
+                            .ok()
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .unwrap_or(0)
+                            .min(5_000);
+
+                        if delay_ms > 0 {
+                            server.telemetry.record(
+                                "test.queue_gate.started",
+                                &server.component,
+                                Some(&slot.id),
+                                Some(&job.request_id),
+                                json!({
+                                    "delay_ms": delay_ms,
+                                    "admitted_generation": job.admitted_generation,
+                                    "execution_generation": slot.generation(),
+                                    "queue_depth": slot.queue_depth(),
+                                    "path": "/test-timeout"
+                                }),
+                            );
+
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+
+                            server.telemetry.record(
+                                "test.queue_gate.completed",
+                                &server.component,
+                                Some(&slot.id),
+                                Some(&job.request_id),
+                                json!({
+                                    "delay_ms": delay_ms,
+                                    "admitted_generation": job.admitted_generation,
+                                    "execution_generation": slot.generation(),
+                                    "queue_depth": slot.queue_depth()
+                                }),
+                            );
+                        }
+                    }
+
+                    // The request and request_id are moved only after
+                    // the test gate has finished.
                     let response = server
                         .process_request(
                             Arc::clone(&slot),
