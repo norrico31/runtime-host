@@ -1,12 +1,12 @@
 use std::{
     convert::Infallible,
-    future::Future,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
+use std::future::Future;
 
 use crate::memory::{MemoryRecord, MemoryRegistry, WASM_PAGE_SIZE};
 
@@ -1106,6 +1106,27 @@ pub(crate) fn mark_instance_memory_reclaimable(
     }
 
     records[0].mark_reclaimable(offset, length)
+}
+
+pub(crate) fn mark_instance_memory_allocated(
+    records: &[Arc<MemoryRecord>],
+    offset: u64,
+    length: u64,
+) -> Result<bool, String> {
+    let offset = usize::try_from(offset)
+        .map_err(|_| "offset exceeds host address space")?;
+
+    let length = usize::try_from(length)
+        .map_err(|_| "length exceeds host address space")?;
+
+    if records.len() != 1 {
+        return Err(format!(
+            "expected exactly one guest memory, found {}",
+            records.len()
+        ));
+    }
+
+    records[0].mark_allocated(offset, length)
 }
 
 impl WasiView for HostState {

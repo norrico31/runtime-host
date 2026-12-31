@@ -14,7 +14,12 @@ use hyper::{Response, StatusCode, body::Incoming, server::conn::http1};
 use serde_json::json;
 
 use instance::{
-    HostState, InstancePool, QueuedResponse, RequestCausalContext, RequestJob,
+    HostState,
+    InstancePool,
+    QueuedResponse,
+    RequestCausalContext,
+    RequestJob,
+    mark_instance_memory_allocated,
     mark_instance_memory_reclaimable,
 };
 
@@ -1783,22 +1788,41 @@ async fn main() -> Result<()> {
             ))
         })?;
 
-        linker
-            .instance("component:sample-wasi-http-rust/memory-reclaimer")?
-            .func_wrap(
-                "mark-reclaimable",
-                |store: wasmtime::StoreContextMut<'_, HostState>,
-                 (offset, length): (u64, u64)|
-                 -> wasmtime::Result<(Result<(), String>,)> {
-                    let result = match store.data().memory_records.lock() {
-                        Ok(records) => mark_instance_memory_reclaimable(&records, offset, length),
-                        Err(_) => Err("memory records mutex poisoned".to_string()),
-                    };
+        let mut memory_reclaimer =
+            linker.instance("component:sample-wasi-http-rust/memory-reclaimer")?;
 
-                    Ok((result,))
-                },
-            )?;
+        memory_reclaimer.func_wrap(
+            "mark-reclaimable",
+            |store: wasmtime::StoreContextMut<'_, HostState>,
+            (offset, length): (u64, u64)|
+            -> wasmtime::Result<(Result<(), String>,)> {
+                let result = match store.data().memory_records.lock() {
+                    Ok(records) => {
+                        mark_instance_memory_reclaimable(&records, offset, length)
+                    }
+                    Err(_) => Err("memory records mutex poisoned".to_string()),
+                };
 
+                Ok((result,))
+            },
+        )?;
+
+        memory_reclaimer.func_wrap(
+            "mark-allocated",
+            |store: wasmtime::StoreContextMut<'_, HostState>,
+            (offset, length): (u64, u64)|
+            -> wasmtime::Result<(Result<bool, String>,)> {
+                let result = match store.data().memory_records.lock() {
+                    Ok(records) => {
+                        mark_instance_memory_allocated(&records, offset, length)
+                    }
+                    Err(_) => Err("memory records mutex poisoned".to_string()),
+                };
+
+                Ok((result,))
+            },
+        )?;
+        
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(|err| {
             wasmtime::Error::msg(format!(
                 "WASI HTTP linker setup failed for '{}': {}",

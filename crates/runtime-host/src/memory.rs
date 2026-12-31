@@ -9,6 +9,7 @@ use std::{
 use wasmtime::{LinearMemory, MemoryCreator, Result as WasmtimeResult};
 
 pub(crate) const WASM_PAGE_SIZE: usize = 64 * 1024;
+
 const LINUX_PAGE_SIZE: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
@@ -180,24 +181,39 @@ impl MemoryRecord {
         Ok(())
     }
 
-    /// Marks a page range as allocated again.
+    /// Marks a previously released page range as allocated again.
     ///
-    /// Pages previously reclaimed with MADV_DONTNEED contain zeros.
-    pub fn mark_allocated(&self, offset: usize, length: usize) -> Result<(), String> {
+    /// Returns true only when every page was physically reclaimed.
+    pub fn mark_allocated(
+        &self,
+        offset: usize,
+        length: usize,
+    ) -> Result<bool, String> {
         let (start, end) = self.validate_range(offset, length)?;
         let mut pages = self.pages.lock().unwrap();
 
+        let first_state = pages[start];
+
+        if !matches!(
+            first_state,
+            PageState::Reclaimed | PageState::Reclaimable
+        ) {
+            return Err("memory range is not available for allocation".into());
+        }
+
         for page in start..end {
-            if pages[page] == PageState::Reserved {
-                return Err(format!("page {} has not been committed", page));
+            if pages[page] != first_state {
+                return Err("memory range contains mixed page states".into());
             }
         }
+
+        let all_reclaimed = first_state == PageState::Reclaimed;
 
         for page in start..end {
             pages[page] = PageState::Allocated;
         }
 
-        Ok(())
+        Ok(all_reclaimed)
     }
 
     /// Discards only pages explicitly marked reclaimable.
