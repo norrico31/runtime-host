@@ -13,6 +13,13 @@ pub(crate) const WASM_PAGE_SIZE: usize = 64 * 1024;
 const LINUX_PAGE_SIZE: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
+pub struct ReclaimedRange {
+    pub offset: usize,
+    pub length: usize,
+    pub page_count: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct MemorySnapshot {
     pub current_bytes: usize,
     pub capacity_bytes: usize,
@@ -184,20 +191,13 @@ impl MemoryRecord {
     /// Marks a previously released page range as allocated again.
     ///
     /// Returns true only when every page was physically reclaimed.
-    pub fn mark_allocated(
-        &self,
-        offset: usize,
-        length: usize,
-    ) -> Result<bool, String> {
+    pub fn mark_allocated(&self, offset: usize, length: usize) -> Result<bool, String> {
         let (start, end) = self.validate_range(offset, length)?;
         let mut pages = self.pages.lock().unwrap();
 
         let first_state = pages[start];
 
-        if !matches!(
-            first_state,
-            PageState::Reclaimed | PageState::Reclaimable
-        ) {
+        if !matches!(first_state, PageState::Reclaimed | PageState::Reclaimable) {
             return Err("memory range is not available for allocation".into());
         }
 
@@ -224,7 +224,7 @@ impl MemoryRecord {
     /// - No host or guest code is accessing these pages.
     /// - The guest allocator has confirmed that the pages are free.
     /// - The range will not be accessed until it is allocated again.
-    pub unsafe fn reclaim_reclaimable_pages(&self) -> Result<usize, String> {
+    pub unsafe fn reclaim_reclaimable_pages(&self) -> Result<Vec<ReclaimedRange>, String> {
         let base = self.base.load(Ordering::Acquire);
 
         if base == 0 {
@@ -232,7 +232,9 @@ impl MemoryRecord {
         }
 
         let mut pages = self.pages.lock().unwrap();
-        let mut reclaimed_this_call = 0usize;
+
+        let mut reclaimed_ranges = Vec::new();
+
         let mut index = 0usize;
 
         while index < pages.len() {
@@ -266,13 +268,19 @@ impl MemoryRecord {
                 pages[page] = PageState::Reclaimed;
             }
 
-            reclaimed_this_call += length;
+            reclaimed_ranges.push(ReclaimedRange {
+                offset,
+                length,
+                page_count: end - start,
+            });
         }
 
-        self.reclaimed_bytes
-            .fetch_add(reclaimed_this_call, Ordering::AcqRel);
+        let reclaimed_bytes: usize = reclaimed_ranges.iter().map(|range| range.length).sum();
 
-        Ok(reclaimed_this_call)
+        self.reclaimed_bytes
+            .fetch_add(reclaimed_bytes, Ordering::AcqRel);
+
+        Ok(reclaimed_ranges)
     }
 
     pub fn resident_bytes(&self) -> io::Result<usize> {

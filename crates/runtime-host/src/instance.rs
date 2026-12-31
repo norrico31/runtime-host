@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::{
     convert::Infallible,
     sync::{
@@ -6,9 +7,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use std::future::Future;
 
-use crate::memory::{MemoryRecord, MemoryRegistry, WASM_PAGE_SIZE};
+use crate::memory::{MemoryRecord, MemoryRegistry, ReclaimedRange, WASM_PAGE_SIZE};
 
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -1113,11 +1113,9 @@ pub(crate) fn mark_instance_memory_allocated(
     offset: u64,
     length: u64,
 ) -> Result<bool, String> {
-    let offset = usize::try_from(offset)
-        .map_err(|_| "offset exceeds host address space")?;
+    let offset = usize::try_from(offset).map_err(|_| "offset exceeds host address space")?;
 
-    let length = usize::try_from(length)
-        .map_err(|_| "length exceeds host address space")?;
+    let length = usize::try_from(length).map_err(|_| "length exceeds host address space")?;
 
     if records.len() != 1 {
         return Err(format!(
@@ -1260,11 +1258,11 @@ impl InstanceSlot {
         self.request_tx.capacity()
     }
 
-    /// Reclaim guest-declared free pages and measure actual mapping residency.
-    ///
     /// Returns:
-    /// (reclaimed_bytes, resident_bytes_before, resident_bytes_after)
-    pub async fn reclaim_reclaimable_memory(&self) -> Result<(usize, usize, usize), String> {
+    /// (reclaimed ranges, resident bytes before, resident bytes after)   
+    pub async fn reclaim_reclaimable_memory(
+        &self,
+    ) -> Result<(Vec<ReclaimedRange>, usize, usize), String> {
         let _runtime_guard = self.runtime.lock().await;
 
         if !self.is_healthy() {
@@ -1278,9 +1276,10 @@ impl InstanceSlot {
             .map_err(|_| "memory records mutex poisoned".to_string())?
             .clone();
 
-        let mut total_reclaimed = 0usize;
+        let mut reclaimed_ranges = Vec::new();
         let mut resident_before = 0usize;
 
+        // Measure resident memory before reclamation.
         for record in &records {
             let resident = record
                 .resident_bytes()
@@ -1291,14 +1290,14 @@ impl InstanceSlot {
                 .ok_or_else(|| "resident memory counter overflow".to_string())?;
         }
 
+        // Reclaim guest-declared free pages and retain their exact ranges.
         for record in &records {
-            let reclaimed = unsafe { record.reclaim_reclaimable_pages()? };
+            let ranges = unsafe { record.reclaim_reclaimable_pages()? };
 
-            total_reclaimed = total_reclaimed
-                .checked_add(reclaimed)
-                .ok_or_else(|| "reclaimed memory counter overflow".to_string())?;
+            reclaimed_ranges.extend(ranges);
         }
 
+        // Measure resident memory after reclamation.
         let mut resident_after = 0usize;
 
         for record in &records {
@@ -1311,7 +1310,7 @@ impl InstanceSlot {
                 .ok_or_else(|| "resident memory counter overflow".to_string())?;
         }
 
-        Ok((total_reclaimed, resident_before, resident_after))
+        Ok((reclaimed_ranges, resident_before, resident_after))
     }
 
     /// Shrinks the single guest linear memory in place.
@@ -1361,11 +1360,9 @@ impl InstanceSlot {
         // Revalidate the guest-declared safe tail while holding
         // the runtime lock. The maintenance worker's earlier
         // snapshot may be stale after runtime replacement.
-        let safe_tail_target = record
-            .reclaimable_tail_shrink_target()
-            .ok_or_else(|| {
-                "no currently reclaimable linear-memory tail; shrink deferred".to_string()
-            })?;
+        let safe_tail_target = record.reclaimable_tail_shrink_target().ok_or_else(|| {
+            "no currently reclaimable linear-memory tail; shrink deferred".to_string()
+        })?;
 
         if new_size < safe_tail_target {
             return Err(format!(

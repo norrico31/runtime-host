@@ -14,13 +14,8 @@ use hyper::{Response, StatusCode, body::Incoming, server::conn::http1};
 use serde_json::json;
 
 use instance::{
-    HostState,
-    InstancePool,
-    QueuedResponse,
-    RequestCausalContext,
-    RequestJob,
-    mark_instance_memory_allocated,
-    mark_instance_memory_reclaimable,
+    HostState, InstancePool, QueuedResponse, RequestCausalContext, RequestJob,
+    mark_instance_memory_allocated, mark_instance_memory_reclaimable,
 };
 
 use std::{
@@ -711,31 +706,41 @@ impl Server {
                     // Reclaim memory only while the current runtime is healthy.
                     if slot.is_healthy() {
                         match slot.reclaim_reclaimable_memory().await {
-                            Ok((reclaimed_bytes, resident_before, resident_after))
-                                if reclaimed_bytes > 0 =>
+                            Ok((reclaimed_ranges, resident_before, resident_after))
+                                if !reclaimed_ranges.is_empty() =>
                             {
+                                let reclaimed_bytes: usize =
+                                    reclaimed_ranges.iter().map(|range| range.length).sum();
+
                                 let resident_reduction =
                                     resident_before.saturating_sub(resident_after);
 
                                 server.telemetry.record(
-                                    "resource.memory.pages_reclaimed",
-                                    &server.component,
-                                    Some(&slot.id),
-                                    None,
-                                    json!({
-                                        "reclaimed_bytes": reclaimed_bytes,
-                                        "reclaimed_mib":
-                                            reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                            "resident_bytes_before": resident_before,
-                                            "resident_bytes_after": resident_after,
-                                            "resident_reduction_bytes": resident_reduction,
-                                            "resident_reduction_mib":
-                                                resident_reduction as f64 / (1024.0 * 1024.0),
-                                                "mechanism": "MADV_DONTNEED",
-                                                "measurement": "mincore",
-                                                "instance_replaced": false
-                                    }),
-                                );
+                                        "resource.memory.pages_reclaimed",
+                                        &server.component,
+                                        Some(&slot.id),
+                                        None,
+                                        json!({
+                                            "reclaimed_bytes": reclaimed_bytes,
+                                            "reclaimed_mib":
+                                                reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                                "reclaimed_ranges": reclaimed_ranges.iter().map(|range| {
+                                                    json!({
+                                                        "offset": range.offset,
+                                                        "length": range.length,
+                                                        "page_count": range.page_count
+                                                    })
+                                                }).collect::<Vec<_>>(),
+                                                "resident_bytes_before": resident_before,
+                                                "resident_bytes_after": resident_after,
+                                                "resident_reduction_bytes": resident_reduction,
+                                                "resident_reduction_mib":
+                                                    resident_reduction as f64 / (1024.0 * 1024.0),
+                                                    "mechanism": "MADV_DONTNEED",
+                                                    "measurement": "mincore",
+                                                    "instance_replaced": false
+                                        }),
+                                        );
 
                                 println!(
                                     "Memory reclamation: instance={} reclaimed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
@@ -755,7 +760,8 @@ impl Server {
                                     Some(&slot.id),
                                     None,
                                     json!({
-                                        "error": error
+                                        "error": error,
+                                        "instance_replaced": false
                                     }),
                                 );
 
@@ -766,19 +772,7 @@ impl Server {
                             }
                         }
                     }
-
-                    // Return the original request result first.
-                    // Never replay a request that may have partially executed.
-                    let _ = job.response_tx.send(response);
-
-                    // Recover before accepting another queued request.
-                    // Requests already in the bounded channel remain queued.
-                    if !slot.is_healthy() {
-                        server.recover_slot_with_retry(&slot).await;
-                        last_activity = tokio::time::Instant::now();
-                    }
                 }
-
                 eprintln!("Request queue worker stopped: {}", slot.id);
             });
         }
@@ -1794,12 +1788,10 @@ async fn main() -> Result<()> {
         memory_reclaimer.func_wrap(
             "mark-reclaimable",
             |store: wasmtime::StoreContextMut<'_, HostState>,
-            (offset, length): (u64, u64)|
-            -> wasmtime::Result<(Result<(), String>,)> {
+             (offset, length): (u64, u64)|
+             -> wasmtime::Result<(Result<(), String>,)> {
                 let result = match store.data().memory_records.lock() {
-                    Ok(records) => {
-                        mark_instance_memory_reclaimable(&records, offset, length)
-                    }
+                    Ok(records) => mark_instance_memory_reclaimable(&records, offset, length),
                     Err(_) => Err("memory records mutex poisoned".to_string()),
                 };
 
@@ -1810,19 +1802,17 @@ async fn main() -> Result<()> {
         memory_reclaimer.func_wrap(
             "mark-allocated",
             |store: wasmtime::StoreContextMut<'_, HostState>,
-            (offset, length): (u64, u64)|
-            -> wasmtime::Result<(Result<bool, String>,)> {
+             (offset, length): (u64, u64)|
+             -> wasmtime::Result<(Result<bool, String>,)> {
                 let result = match store.data().memory_records.lock() {
-                    Ok(records) => {
-                        mark_instance_memory_allocated(&records, offset, length)
-                    }
+                    Ok(records) => mark_instance_memory_allocated(&records, offset, length),
                     Err(_) => Err("memory records mutex poisoned".to_string()),
                 };
 
                 Ok((result,))
             },
         )?;
-        
+
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(|err| {
             wasmtime::Error::msg(format!(
                 "WASI HTTP linker setup failed for '{}': {}",
