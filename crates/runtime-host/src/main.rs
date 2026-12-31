@@ -703,6 +703,12 @@ impl Server {
 
                     record_instance_host_correlation(&server, &slot);
 
+                    // Return the original request result before background maintenance.
+                    // Never replay a request that may have partially executed.
+                    let _ = job.response_tx.send(response);
+
+                    // Reset idle tracking after request completion.
+                    last_activity = tokio::time::Instant::now();
                     // Reclaim memory only while the current runtime is healthy.
                     if slot.is_healthy() {
                         match slot.reclaim_reclaimable_memory().await {
