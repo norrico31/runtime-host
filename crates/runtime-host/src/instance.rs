@@ -1246,6 +1246,10 @@ impl InstanceSlot {
     pub async fn reclaim_reclaimable_memory(&self) -> Result<(usize, usize, usize), String> {
         let _runtime_guard = self.runtime.lock().await;
 
+        if !self.is_healthy() {
+            return Err("instance is unhealthy; memory reclaim deferred".into());
+        }
+
         // Snapshot records while holding the collection mutex.
         let records = self
             .memory_records
@@ -1318,6 +1322,36 @@ impl InstanceSlot {
         }
 
         let record = &records[0];
+
+        // Do not reconfigure an instance while it is unhealthy
+        // or undergoing runtime recovery.
+        if !self.is_healthy() {
+            return Err("instance is unhealthy; memory shrink deferred".into());
+        }
+
+        // Wasmtime memory sizes must be aligned to WASM pages.
+        if new_size % WASM_PAGE_SIZE != 0 {
+            return Err(format!(
+                "new size is not aligned to WASM page size: new={} page_size={}",
+                new_size, WASM_PAGE_SIZE
+            ));
+        }
+
+        // Revalidate the guest-declared safe tail while holding
+        // the runtime lock. The maintenance worker's earlier
+        // snapshot may be stale after runtime replacement.
+        let safe_tail_target = record
+            .reclaimable_tail_shrink_target()
+            .ok_or_else(|| {
+                "no currently reclaimable linear-memory tail; shrink deferred".to_string()
+            })?;
+
+        if new_size < safe_tail_target {
+            return Err(format!(
+                "requested shrink exceeds currently reclaimable tail: requested={} safe_target={}",
+                new_size, safe_tail_target
+            ));
+        }
 
         let base = record.base_address();
 
