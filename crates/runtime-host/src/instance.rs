@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::memory::{MemoryRecord, MemoryRegistry};
+use crate::memory::{MemoryRecord, MemoryRegistry, WASM_PAGE_SIZE};
 
 use http_body_util::{BodyExt, Full};
 use hyper::{

@@ -8,7 +8,7 @@ use std::{
 
 use wasmtime::{LinearMemory, MemoryCreator, Result as WasmtimeResult};
 
-const WASM_PAGE_SIZE: usize = 64 * 1024;
+pub(crate) const WASM_PAGE_SIZE: usize = 64 * 1024;
 const LINUX_PAGE_SIZE: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
