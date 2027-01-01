@@ -231,6 +231,28 @@ impl MemoryRecord {
     /// - The guest allocator has confirmed that the pages are free.
     /// - The range will not be accessed until it is allocated again.
     pub unsafe fn reclaim_reclaimable_pages(&self) -> Result<Vec<ReclaimedRange>, ReclaimFailure> {
+        unsafe {
+            self.reclaim_reclaimable_pages_with(|address, length| {
+                let result = libc::madvise(address.cast(), length, libc::MADV_DONTNEED);
+
+                if result != 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    /// Internal implementation with an injectable discard operation.
+    /// The injected operation is used by deterministic failure-path tests.
+    unsafe fn reclaim_reclaimable_pages_with<F>(
+        &self,
+        mut discard: F,
+    ) -> Result<Vec<ReclaimedRange>, ReclaimFailure>
+    where
+        F: FnMut(*mut u8, usize) -> io::Result<()>,
+    {
         let base = self.base.load(Ordering::Acquire);
 
         if base == 0 {
@@ -264,24 +286,16 @@ impl MemoryRecord {
             let end = index;
             let offset = start * LINUX_PAGE_SIZE;
             let length = (end - start) * LINUX_PAGE_SIZE;
-
             let address = unsafe { (base as *mut u8).add(offset) };
 
-            let result = unsafe { libc::madvise(address.cast(), length, libc::MADV_DONTNEED) };
-
-            if result != 0 {
-                let error = format!(
-                    "madvise(MADV_DONTNEED) failed: {}",
-                    io::Error::last_os_error()
-                );
-
+            if let Err(err) = discard(address, length) {
                 if reclaimed_bytes > 0 {
                     self.reclaimed_bytes
                         .fetch_add(reclaimed_bytes, Ordering::AcqRel);
                 }
 
                 return Err(ReclaimFailure {
-                    error,
+                    error: format!("madvise(MADV_DONTNEED) failed: {err}"),
                     reclaimed_ranges,
                 });
             }
@@ -817,9 +831,11 @@ fn memory_record_page_reclamation() {
 
     let reclaimed = unsafe { record.reclaim_reclaimable_pages() }.expect("page reclamation failed");
 
+    let reclaimed_bytes: usize = reclaimed.iter().map(|range| range.length).sum();
+
     let after = read_process_memory_snapshot().unwrap();
 
-    assert_eq!(reclaimed, SIZE);
+    assert_eq!(reclaimed_bytes, SIZE);
     assert_eq!(record.snapshot().reclaimed_bytes, SIZE);
 
     for offset in (0..SIZE).step_by(PAGE) {
@@ -827,7 +843,7 @@ fn memory_record_page_reclamation() {
     }
 
     println!("\n===== MEMORY RECORD RECLAIM =====");
-    println!("Reclaimed: {} MiB", reclaimed / 1024 / 1024);
+    println!("Reclaimed: {} MiB", reclaimed_bytes / 1024 / 1024);
     println!("RSS before: {} KiB", before.rss_bytes / 1024);
     println!("RSS after: {} KiB", after.rss_bytes / 1024);
     println!("PSS before: {} KiB", before.pss_bytes / 1024);
@@ -880,7 +896,9 @@ fn memory_record_madvise_reduces_resident_pages() {
 
     let reclaimed = unsafe { record.reclaim_reclaimable_pages().unwrap() };
 
-    assert_eq!(reclaimed, SIZE);
+    let reclaimed_bytes: usize = reclaimed.iter().map(|range| range.length).sum();
+
+    assert_eq!(reclaimed_bytes, SIZE);
 
     let after = record.resident_bytes().unwrap();
 
@@ -893,6 +911,97 @@ fn memory_record_madvise_reduces_resident_pages() {
         after <= SIZE / 10,
         "too many pages remain resident after reclaim: {after} bytes"
     );
+
+    unsafe {
+        libc::munmap(mapping, SIZE);
+    }
+}
+
+#[test]
+fn memory_record_preserves_partial_reclaim_on_failure() {
+    const PAGE: usize = 4096;
+    const SIZE: usize = PAGE * 3;
+
+    let mapping = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+
+    assert_ne!(mapping, libc::MAP_FAILED);
+
+    let base = mapping.cast::<u8>();
+
+    // Touch all three pages so they are backed by physical pages.
+    for offset in (0..SIZE).step_by(PAGE) {
+        unsafe {
+            base.add(offset).write_volatile(0xA5);
+        }
+    }
+
+    let record = MemoryRecord::new(base, SIZE, SIZE, SIZE, SIZE);
+
+    // Two separate reclaimable ranges, separated by an allocated page.
+    record.mark_reclaimable(0, PAGE).unwrap();
+    record.mark_reclaimable(PAGE * 2, PAGE).unwrap();
+
+    let mut discard_calls = 0usize;
+
+    let result = unsafe {
+        record.reclaim_reclaimable_pages_with(|address, length| {
+            discard_calls += 1;
+
+            if discard_calls == 2 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+
+            let result = libc::madvise(address.cast(), length, libc::MADV_DONTNEED);
+
+            if result != 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })
+    };
+
+    let failure = result.expect_err("second reclaim should fail");
+
+    // Exactly two reclaim operations were attempted.
+    assert_eq!(discard_calls, 2);
+
+    // Only the first range was successfully reclaimed.
+    assert_eq!(failure.reclaimed_ranges.len(), 1);
+    assert_eq!(failure.reclaimed_ranges[0].offset, 0);
+    assert_eq!(failure.reclaimed_ranges[0].length, PAGE);
+    assert_eq!(failure.reclaimed_ranges[0].page_count, 1);
+
+    // Successful partial progress must be reflected in accounting.
+    assert_eq!(record.snapshot().reclaimed_bytes, PAGE);
+
+    // Verify page-state transitions.
+    {
+        let pages = record.pages.lock().unwrap();
+
+        assert_eq!(pages[0], PageState::Reclaimed);
+        assert_eq!(pages[1], PageState::Allocated);
+        assert_eq!(pages[2], PageState::Reclaimable);
+    }
+
+    // First page was discarded and reads as zero.
+    assert_eq!(unsafe { base.read_volatile() }, 0);
+
+    // Second range was never discarded.
+    assert_eq!(unsafe { base.add(PAGE * 2).read_volatile() }, 0xA5);
+
+    println!("Partial reclaim failure test: PASSED");
+    println!("Successful reclaimed bytes: {PAGE}");
+    println!("Failed range remains reclaimable: PASSED");
 
     unsafe {
         libc::munmap(mapping, SIZE);
