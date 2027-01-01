@@ -1178,6 +1178,14 @@ pub struct InstanceSlot {
     request_rx: Mutex<Option<mpsc::Receiver<RequestJob>>>,
 }
 
+#[derive(Debug)]
+pub struct InstanceReclaimFailure {
+    pub error: String,
+    pub reclaimed_ranges: Vec<ReclaimedRange>,
+    pub resident_before: usize,
+    pub resident_after: Option<usize>,
+}
+
 impl InstanceSlot {
     pub fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire)
@@ -1258,56 +1266,129 @@ impl InstanceSlot {
         self.request_tx.capacity()
     }
 
-    /// Returns:
-    /// (reclaimed ranges, resident bytes before, resident bytes after)   
     pub async fn reclaim_reclaimable_memory(
         &self,
-    ) -> Result<(Vec<ReclaimedRange>, usize, usize), String> {
+    ) -> Result<(Vec<ReclaimedRange>, usize, usize), InstanceReclaimFailure> {
+        let mut reclaimed_ranges = Vec::new();
+
         let _runtime_guard = self.runtime.lock().await;
 
         if !self.is_healthy() {
-            return Err("instance is unhealthy; memory reclaim deferred".into());
+            return Err(InstanceReclaimFailure {
+                error: "instance is unhealthy; memory reclaim deferred".into(),
+                reclaimed_ranges,
+                resident_before: 0,
+                resident_after: None,
+            });
         }
 
-        // Snapshot records while holding the collection mutex.
-        let records = self
-            .memory_records
-            .lock()
-            .map_err(|_| "memory records mutex poisoned".to_string())?
-            .clone();
+        let records = match self.memory_records.lock() {
+            Ok(records) => records.clone(),
+            Err(_) => {
+                return Err(InstanceReclaimFailure {
+                    error: "memory records mutex poisoned".into(),
+                    reclaimed_ranges,
+                    resident_before: 0,
+                    resident_after: None,
+                });
+            }
+        };
 
-        let mut reclaimed_ranges = Vec::new();
         let mut resident_before = 0usize;
 
         // Measure resident memory before reclamation.
         for record in &records {
-            let resident = record
-                .resident_bytes()
-                .map_err(|error| format!("resident memory measurement failed: {error}"))?;
+            let resident = match record.resident_bytes() {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(InstanceReclaimFailure {
+                        error: format!("resident memory measurement failed: {error}"),
+                        reclaimed_ranges,
+                        resident_before,
+                        resident_after: None,
+                    });
+                }
+            };
 
-            resident_before = resident_before
-                .checked_add(resident)
-                .ok_or_else(|| "resident memory counter overflow".to_string())?;
+            resident_before = match resident_before.checked_add(resident) {
+                Some(value) => value,
+                None => {
+                    return Err(InstanceReclaimFailure {
+                        error: "resident memory counter overflow before reclamation".into(),
+                        reclaimed_ranges,
+                        resident_before,
+                        resident_after: None,
+                    });
+                }
+            };
         }
 
-        // Reclaim guest-declared free pages and retain their exact ranges.
+        // Reclaim guest-declared free pages, preserving partial progress.
         for record in &records {
-            let ranges = unsafe { record.reclaim_reclaimable_pages()? };
+            match unsafe { record.reclaim_reclaimable_pages() } {
+                Ok(ranges) => {
+                    reclaimed_ranges.extend(ranges);
+                }
+                Err(failure) => {
+                    reclaimed_ranges.extend(failure.reclaimed_ranges);
 
-            reclaimed_ranges.extend(ranges);
+                    // Measure resident memory even after a partial failure.
+                    let mut resident_after = Some(0usize);
+
+                    for record in &records {
+                        match record.resident_bytes() {
+                            Ok(value) => {
+                                resident_after =
+                                    resident_after.and_then(|total| total.checked_add(value));
+                            }
+                            Err(_) => {
+                                resident_after = None;
+                                break;
+                            }
+                        }
+
+                        if resident_after.is_none() {
+                            break;
+                        }
+                    }
+
+                    return Err(InstanceReclaimFailure {
+                        error: failure.error,
+                        reclaimed_ranges,
+                        resident_before,
+                        resident_after,
+                    });
+                }
+            }
         }
 
         // Measure resident memory after reclamation.
         let mut resident_after = 0usize;
 
         for record in &records {
-            let resident = record
-                .resident_bytes()
-                .map_err(|error| format!("resident memory measurement failed: {error}"))?;
+            let resident = match record.resident_bytes() {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(InstanceReclaimFailure {
+                        error: format!("resident memory measurement failed: {error}"),
+                        reclaimed_ranges,
+                        resident_before,
+                        resident_after: None,
+                    });
+                }
+            };
 
-            resident_after = resident_after
-                .checked_add(resident)
-                .ok_or_else(|| "resident memory counter overflow".to_string())?;
+            resident_after = match resident_after.checked_add(resident) {
+                Some(value) => value,
+                None => {
+                    return Err(InstanceReclaimFailure {
+                        error: "resident memory counter overflow after reclamation".into(),
+                        reclaimed_ranges,
+                        resident_before,
+                        resident_after: None,
+                    });
+                }
+            };
         }
 
         Ok((reclaimed_ranges, resident_before, resident_after))

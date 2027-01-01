@@ -26,6 +26,12 @@ pub struct MemorySnapshot {
     pub reclaimed_bytes: usize,
 }
 
+#[derive(Debug)]
+pub struct ReclaimFailure {
+    pub error: String,
+    pub reclaimed_ranges: Vec<ReclaimedRange>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageState {
     Reserved,
@@ -224,17 +230,23 @@ impl MemoryRecord {
     /// - No host or guest code is accessing these pages.
     /// - The guest allocator has confirmed that the pages are free.
     /// - The range will not be accessed until it is allocated again.
-    pub unsafe fn reclaim_reclaimable_pages(&self) -> Result<Vec<ReclaimedRange>, String> {
+    pub unsafe fn reclaim_reclaimable_pages(&self) -> Result<Vec<ReclaimedRange>, ReclaimFailure> {
         let base = self.base.load(Ordering::Acquire);
 
         if base == 0 {
-            return Err("memory mapping has been released".into());
+            return Err(ReclaimFailure {
+                error: "memory mapping has been released".into(),
+                reclaimed_ranges: Vec::new(),
+            });
         }
 
-        let mut pages = self.pages.lock().unwrap();
+        let mut pages = self.pages.lock().map_err(|_| ReclaimFailure {
+            error: "memory page-state mutex poisoned".into(),
+            reclaimed_ranges: Vec::new(),
+        })?;
 
         let mut reclaimed_ranges = Vec::new();
-
+        let mut reclaimed_bytes = 0usize;
         let mut index = 0usize;
 
         while index < pages.len() {
@@ -258,15 +270,22 @@ impl MemoryRecord {
             let result = unsafe { libc::madvise(address.cast(), length, libc::MADV_DONTNEED) };
 
             if result != 0 {
-                return Err(format!(
+                let error = format!(
                     "madvise(MADV_DONTNEED) failed: {}",
                     io::Error::last_os_error()
-                ));
+                );
+
+                return Err(ReclaimFailure {
+                    error,
+                    reclaimed_ranges,
+                });
             }
 
             for page in start..end {
                 pages[page] = PageState::Reclaimed;
             }
+
+            reclaimed_bytes += length;
 
             reclaimed_ranges.push(ReclaimedRange {
                 offset,
@@ -274,8 +293,6 @@ impl MemoryRecord {
                 page_count: end - start,
             });
         }
-
-        let reclaimed_bytes: usize = reclaimed_ranges.iter().map(|range| range.length).sum();
 
         self.reclaimed_bytes
             .fetch_add(reclaimed_bytes, Ordering::AcqRel);

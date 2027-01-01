@@ -709,76 +709,117 @@ impl Server {
 
                     // Reset idle tracking after request completion.
                     last_activity = tokio::time::Instant::now();
-                    // Reclaim memory only while the current runtime is healthy.
+
                     if slot.is_healthy() {
-                        match slot.reclaim_reclaimable_memory().await {
-                            Ok((reclaimed_ranges, resident_before, resident_after))
-                                if !reclaimed_ranges.is_empty() =>
-                            {
-                                let reclaimed_bytes: usize =
-                                    reclaimed_ranges.iter().map(|range| range.length).sum();
+                        let reclaim_result = slot.reclaim_reclaimable_memory().await;
 
-                                let resident_reduction =
-                                    resident_before.saturating_sub(resident_after);
+                        match reclaim_result {
+                            Ok((reclaimed_ranges, resident_before, resident_after)) => {
+                                if !reclaimed_ranges.is_empty() {
+                                    let reclaimed_bytes: usize =
+                                        reclaimed_ranges.iter().map(|range| range.length).sum();
 
-                                server.telemetry.record(
+                                    let resident_reduction =
+                                        resident_before.saturating_sub(resident_after);
+
+                                    server.telemetry.record(
                                         "resource.memory.pages_reclaimed",
                                         &server.component,
                                         Some(&slot.id),
                                         None,
                                         json!({
                                             "reclaimed_bytes": reclaimed_bytes,
-                                            "reclaimed_mib":
-                                                reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                                "reclaimed_ranges": reclaimed_ranges.iter().map(|range| {
-                                                    json!({
-                                                        "offset": range.offset,
-                                                        "length": range.length,
-                                                        "page_count": range.page_count
-                                                    })
-                                                }).collect::<Vec<_>>(),
-                                                "resident_bytes_before": resident_before,
-                                                "resident_bytes_after": resident_after,
-                                                "resident_reduction_bytes": resident_reduction,
-                                                "resident_reduction_mib":
-                                                    resident_reduction as f64 / (1024.0 * 1024.0),
-                                                    "mechanism": "MADV_DONTNEED",
-                                                    "measurement": "mincore",
-                                                    "instance_replaced": false
+                                            "reclaimed_mib": reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                            "reclaimed_ranges": reclaimed_ranges.iter().map(|range| {
+                                                json!({
+                                                    "offset": range.offset,
+                                                    "length": range.length,
+                                                    "page_count": range.page_count
+                                                })
+                                            }).collect::<Vec<_>>(),
+                                            "resident_bytes_before": resident_before,
+                                            "resident_bytes_after": resident_after,
+                                            "resident_reduction_bytes": resident_reduction,
+                                            "resident_reduction_mib":
+                                                resident_reduction as f64 / (1024.0 * 1024.0),
+                                                "mechanism": "MADV_DONTNEED",
+                                                "measurement": "mincore",
+                                                "instance_replaced": false
                                         }),
                                         );
 
-                                println!(
-                                    "Memory reclamation: instance={} reclaimed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
-                                    slot.id,
-                                    reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                    resident_before as f64 / (1024.0 * 1024.0),
-                                    resident_after as f64 / (1024.0 * 1024.0),
-                                );
+                                    println!(
+                                        "Memory reclamation: instance={} reclaimed={:.2} MiB resident_before={:.2} MiB resident_after={:.2} MiB",
+                                        slot.id,
+                                        reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                        resident_before as f64 / (1024.0 * 1024.0),
+                                        resident_after as f64 / (1024.0 * 1024.0),
+                                    );
+                                }
                             }
 
-                            Ok(_) => {}
+                            Err(failure) => {
+                                // Record successful reclamation even if a later range failed.
+                                if !failure.reclaimed_ranges.is_empty() {
+                                    let reclaimed_bytes: usize = failure
+                                        .reclaimed_ranges
+                                        .iter()
+                                        .map(|range| range.length)
+                                        .sum();
 
-                            Err(error) => {
+                                    server.telemetry.record(
+                                        "resource.memory.pages_reclaimed",
+                                        &server.component,
+                                        Some(&slot.id),
+                                        None,
+                                        json!({
+                                            "reclaimed_bytes": reclaimed_bytes,
+                                            "reclaimed_ranges": failure.reclaimed_ranges.iter().map(|range| {
+                                                json!({
+                                                    "offset": range.offset,
+                                                    "length": range.length,
+                                                    "page_count": range.page_count
+                                                })
+                                            }).collect::<Vec<_>>(),
+                                            "resident_bytes_before": failure.resident_before,
+                                            "resident_bytes_after": failure.resident_after,
+                                            "partial_success": true,
+                                            "mechanism": "MADV_DONTNEED",
+                                            "measurement": "mincore",
+                                            "instance_replaced": false
+                                        }),
+                                        );
+                                }
+
                                 server.telemetry.record(
                                     "resource.memory.reclaim_failed",
                                     &server.component,
                                     Some(&slot.id),
                                     None,
                                     json!({
-                                        "error": error,
-                                        "instance_replaced": false
+                                        "error": failure.error,
+                                        "partial_success": !failure.reclaimed_ranges.is_empty(),
+                                        "reclaimed_ranges_count": failure.reclaimed_ranges.len(),
+                                        "reclaimed_bytes": failure.reclaimed_ranges.iter()
+                                            .map(|range| range.length)
+                                            .sum::<usize>(),
+                                            "resident_bytes_before": failure.resident_before,
+                                            "resident_bytes_after": failure.resident_after,
+                                            "instance_replaced": false
                                     }),
                                 );
 
                                 eprintln!(
-                                    "Memory reclamation failed: instance={} error={}",
-                                    slot.id, error
+                                    "Memory reclamation failed: instance={} error={} partial_ranges={}",
+                                    slot.id,
+                                    failure.error,
+                                    failure.reclaimed_ranges.len()
                                 );
                             }
                         }
                     }
                 }
+
                 eprintln!("Request queue worker stopped: {}", slot.id);
             });
         }
