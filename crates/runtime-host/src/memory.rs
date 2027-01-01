@@ -275,6 +275,11 @@ impl MemoryRecord {
                     io::Error::last_os_error()
                 );
 
+                if reclaimed_bytes > 0 {
+                    self.reclaimed_bytes
+                        .fetch_add(reclaimed_bytes, Ordering::AcqRel);
+                }
+
                 return Err(ReclaimFailure {
                     error,
                     reclaimed_ranges,
