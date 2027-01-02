@@ -797,7 +797,7 @@ impl Server {
                                     Some(&slot.id),
                                     None,
                                     json!({
-                                        "error": failure.error,
+                                        "error": failure.error.clone(),
                                         "partial_success": !failure.reclaimed_ranges.is_empty(),
                                         "reclaimed_ranges_count": failure.reclaimed_ranges.len(),
                                         "reclaimed_bytes": failure.reclaimed_ranges.iter()
